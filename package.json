@@ -1,0 +1,48 @@
+{
+  "name": "redundo",
+  "version": "0.1.0",
+  "description": "Find the code you already wrote.",
+  "author": "Abubakar Bunamay",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AbubakarBunamay/redundo.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AbubakarBunamay/redundo/issues"
+  },
+  "homepage": "https://github.com/AbubakarBunamay/redundo#readme",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "redundo": "dist/src/cli.js"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "assets"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/test/unit/*.test.js dist/test/integration/*.test.js",
+    "pilot": "npm run build && node --test dist/test/pilot/*.test.js",
+    "evaluate": "npm run build && node dist/src/evaluation/replay.js",
+    "pack:check": "npm run build && npm pack --dry-run",
+    "verify": "npm run check && npm test && npm run pilot && npm run pack:check",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run verify"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  }
+}
