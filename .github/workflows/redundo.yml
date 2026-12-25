@@ -27,7 +27,7 @@ jobs:
       - name: Scan pull request
         env:
           REDUNDO_BASE: ${{ github.event.pull_request.base.sha }}
-          REDUNDO_HEAD: ${{ github.event.pull_request.merge_commit_sha }}
+          REDUNDO_HEAD: ${{ github.sha }}
         run: node dist/src/cli.js scan --base "$REDUNDO_BASE" --head "$REDUNDO_HEAD" --format json > redundo-report.json
 
       - name: Upload report

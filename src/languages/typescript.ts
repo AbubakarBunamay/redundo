@@ -1,6 +1,6 @@
 import ts from "typescript";
-import { createHash } from "node:crypto";
-import type { Diagnostic, FunctionCandidate, Language, SourceReference } from "../types";
+import type { Diagnostic, FunctionCandidate, Language } from "../types";
+import { fingerprintOf } from "./lexer";
 
 export type TypeScriptFunction = FunctionCandidate;
 
@@ -26,27 +26,16 @@ function isPropertyName(node: ts.Identifier): boolean {
     (ts.isMethodDeclaration(parent) && parent.name === node) ||
     (ts.isMethodSignature(parent) && parent.name === node) ||
     (ts.isPropertySignature(parent) && parent.name === node) ||
-    (ts.isShorthandPropertyAssignment(parent) && parent.name === node) ||
+    (ts.isPropertyDeclaration(parent) && parent.name === node) ||
+    (ts.isAccessor(parent) && parent.name === node) ||
+    (ts.isBindingElement(parent) && parent.propertyName === node) ||
+    (ts.isJsxAttribute(parent) && parent.name === node) ||
     (ts.isQualifiedName(parent) && parent.right === node) ||
     (ts.isEnumMember(parent) && parent.name === node)
   );
 }
 
-function isDeclarationName(node: ts.Identifier): boolean {
-  const parent = node.parent;
-  return (
-    (ts.isVariableDeclaration(parent) && parent.name === node) ||
-    (ts.isFunctionDeclaration(parent) && parent.name === node) ||
-    (ts.isParameter(parent) && parent.name === node) ||
-    (ts.isBindingElement(parent) && parent.name === node) ||
-    (ts.isImportClause(parent) && parent.name === node) ||
-    (ts.isImportSpecifier(parent) && parent.name === node) ||
-    (ts.isTypeParameterDeclaration(parent) && parent.name === node) ||
-    false
-  );
-}
-
-function hasParameterShadowing(body: ts.Block, parameters: Set<string>): boolean {
+function hasParameterShadowing(body: ts.ConciseBody, parameters: Set<string>): boolean {
   let shadowed = false;
   const visit = (node: ts.Node): void => {
     if (shadowed) return;
@@ -63,18 +52,18 @@ function hasParameterShadowing(body: ts.Block, parameters: Set<string>): boolean
   return shadowed;
 }
 
-function hasNestedFunction(body: ts.Block): boolean {
+function hasNestedFunction(body: ts.ConciseBody): boolean {
   let nested = false;
   const visit = (node: ts.Node): void => {
     if (nested) return;
-    if (node !== body && ts.isFunctionLike(node)) { nested = true; return; }
+    if (ts.isFunctionLike(node)) { nested = true; return; }
     ts.forEachChild(node, visit);
   };
   visit(body);
   return nested;
 }
 
-function localNames(body: ts.Block, parameters: string[]): string[] {
+function localNames(body: ts.ConciseBody, parameters: string[]): string[] {
   if (hasNestedFunction(body)) return [];
   const names: string[] = [];
   const visit = (node: ts.Node): void => {
@@ -85,48 +74,96 @@ function localNames(body: ts.Block, parameters: string[]): string[] {
   return [...new Set(names)];
 }
 
-function canonicalizeBody(body: ts.Block, parameters: string[]): string {
-  const parameterMap = new Map(parameters.map((name, index) => [name, `__param_${index}`]));
-  const localMap = new Map(localNames(body, parameters).map((name, index) => [name, `__local_${index}`]));
-  const transformed = ts.transform(body, [(context) => {
-    const visit: ts.Visitor = (node: ts.Node) => {
-      if (ts.isIdentifier(node) && !isPropertyName(node)) {
-        const replacement = parameterMap.get(node.text) ?? localMap.get(node.text);
-        const isLocalDeclaration = localMap.has(node.text) && isDeclarationName(node);
-        if (replacement && (!isDeclarationName(node) || isLocalDeclaration)) return ts.factory.createIdentifier(replacement);
-      }
-      return ts.visitEachChild(node, visit, context);
-    };
-    return (node) => ts.visitNode(node, visit) as ts.Block;
-  }]);
-  const printer = ts.createPrinter({ newLine: ts.NewLineKind.LineFeed, removeComments: true });
-  const normalized = printer.printNode(ts.EmitHint.Unspecified, transformed.transformed[0], body.getSourceFile());
-  transformed.dispose();
-  return normalized.replace(/\s+/g, " ").trim();
+interface CanonicalBody { structure: string; words: string; }
+
+/** Serializes syntax structure and token text, so whitespace inside literals and operator grouping both count. */
+function canonicalizeBody(body: ts.ConciseBody, parameters: string[]): CanonicalBody {
+  const source = body.getSourceFile();
+  const names = new Map(parameters.map((name, index) => [name, `__param_${index}`]));
+  localNames(body, parameters).forEach((name, index) => names.set(name, `__local_${index}`));
+  const words: string[] = [];
+  const leaf = (value: string): string => { words.push(value); return value; };
+  const visit = (node: ts.Node): string => {
+    if (ts.isIdentifier(node)) return leaf(isPropertyName(node) ? node.text : names.get(node.text) ?? node.text);
+    if (ts.isStringLiteral(node) && !ts.isJsxAttribute(node.parent)) return leaf(JSON.stringify(node.text));
+    if (ts.isShorthandPropertyAssignment(node) && names.has(node.name.text)) return `[${node.kind} ${leaf(node.name.text)} : ${leaf(names.get(node.name.text)!)}]`;
+    const children = node.getChildren(source).filter((child) => child.kind < ts.SyntaxKind.FirstJSDocNode || child.kind > ts.SyntaxKind.LastJSDocNode);
+    if (children.length === 0) return leaf(node.getText(source));
+    const kept = children.filter((child, index) => {
+      if (child.kind === ts.SyntaxKind.SemicolonToken) return ts.isForStatement(node);
+      const trailingComma = child.kind === ts.SyntaxKind.CommaToken && index === children.length - 1 && index > 0;
+      return !trailingComma || ts.isOmittedExpression(children[index - 1]);
+    }).map((child) => ts.isReturnStatement(node) && ts.isExpression(child) ? withoutParentheses(child) : child);
+    return `[${node.kind} ${kept.map(visit).join(" ")}]`;
+  };
+  if (ts.isBlock(body)) {
+    const structure = body.statements.map(visit).join(" ");
+    return { structure, words: words.join(" ") };
+  }
+  // `=> value` and `{ return value; }` are the same implementation.
+  const structure = `[${ts.SyntaxKind.ReturnStatement} ${leaf("return")} ${visit(withoutParentheses(body))}]`;
+  return { structure, words: words.join(" ") };
 }
 
-function isTrivialFunction(body: ts.Block, parameterCount: number): boolean {
-  if (body.statements.length !== 1) return false;
+function withoutParentheses(expression: ts.Expression): ts.Expression {
+  return ts.isParenthesizedExpression(expression) ? withoutParentheses(expression.expression) : expression;
+}
+
+function returnedExpression(body: ts.ConciseBody): ts.Expression | undefined {
+  if (!ts.isBlock(body)) return withoutParentheses(body);
   const statement = body.statements[0];
-  if (!ts.isReturnStatement(statement) || !statement.expression) return false;
-  const expression = statement.expression;
-  if (ts.isStringLiteral(expression) || ts.isNumericLiteral(expression) || expression.kind === ts.SyntaxKind.TrueKeyword || expression.kind === ts.SyntaxKind.FalseKeyword || expression.kind === ts.SyntaxKind.NullKeyword) return true;
-  if (ts.isIdentifier(expression) && parameterCount === 1) return true;
-  if (ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) && expression.arguments.length <= 2) return true;
-  return false;
+  if (body.statements.length !== 1 || !ts.isReturnStatement(statement) || !statement.expression) return undefined;
+  return withoutParentheses(statement.expression);
 }
 
-function makeFunction(source: ts.SourceFile, path: string, name: string, node: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression | ts.MethodDeclaration, exported: boolean, language: Language): TypeScriptFunction | undefined {
-  if (!node.body || !ts.isBlock(node.body) || !node.parameters.every((parameter) => ts.isIdentifier(parameter.name))) return undefined;
+function isTrivialFunction(body: ts.ConciseBody): boolean {
+  if (ts.isBlock(body) && body.statements.length === 0) return true;
+  const expression = returnedExpression(body);
+  if (!expression) return false;
+  if (ts.isIdentifier(expression) || ts.isLiteralExpression(expression)) return true;
+  if ([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(expression.kind)) return true;
+  if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)) return true;
+  return ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) && expression.arguments.length <= 2 && expression.arguments.every(isSimpleArgument);
+}
+
+function isSimpleArgument(expression: ts.Expression): boolean {
+  return ts.isIdentifier(expression) || ts.isLiteralExpression(expression) || (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression));
+}
+
+/** Describes `this`, which refers to a different object in each class or function. */
+function receiverOf(node: ts.Node, body: ts.ConciseBody): string {
+  let found = false;
+  const visit = (child: ts.Node): void => {
+    if (child.kind === ts.SyntaxKind.ThisKeyword || child.kind === ts.SyntaxKind.SuperKeyword) found = true;
+    if (!found) ts.forEachChild(child, visit);
+  };
+  visit(body);
+  if (!found) return "";
+  return ts.isClassLike(node.parent) ? `this=${node.parent.name?.text ?? "anonymous"}` : "this=function";
+}
+
+type FunctionNode = ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression | ts.MethodDeclaration;
+
+function makeFunction(source: ts.SourceFile, path: string, name: string, node: FunctionNode, exported: boolean, language: Language): TypeScriptFunction | undefined {
+  if (!node.body || !node.parameters.every((parameter) => ts.isIdentifier(parameter.name))) return undefined;
   const parameterNames = node.parameters.map((parameter) => (parameter.name as ts.Identifier).text);
   if (hasParameterShadowing(node.body, new Set(parameterNames))) return undefined;
   const start = node.getStart(source);
   const end = node.end;
-  const body = node.body;
-  const canonical = canonicalizeBody(body, parameterNames);
-  const parameterTypes = node.parameters.map((parameter) => parameter.type?.getText(source).replace(/\s+/g, " ").trim() ?? "unknown");
-  const returnType = node.type?.getText(source).replace(/\s+/g, " ").trim() ?? "unknown";
-  const signature = `${node.parameters.length}:${node.parameters.map((parameter) => parameter.questionToken ? "optional" : parameter.dotDotDotToken ? "rest" : "required").join(",")}:${parameterTypes.join(",")}:${returnType}:${hasModifier(node, ts.SyntaxKind.AsyncKeyword) ? "async" : "sync"}`;
+  const canonical = canonicalizeBody(node.body, parameterNames);
+  const textOf = (part: ts.Node | undefined): string => part?.getText(source).replace(/\s+/g, " ").trim() ?? "unknown";
+  const shapes = node.parameters.map((parameter) => {
+    const presence = parameter.questionToken ? "optional" : parameter.dotDotDotToken ? "rest" : "required";
+    return `${presence} ${textOf(parameter.type)}${parameter.initializer ? ` = ${parameter.initializer.getText(source)}` : ""}`;
+  });
+  const signature = [
+    node.parameters.length,
+    shapes.join(","),
+    textOf(node.type),
+    `${hasModifier(node, ts.SyntaxKind.AsyncKeyword) ? "async" : "sync"}${node.asteriskToken ? " generator" : ""}`,
+    node.typeParameters?.map(textOf).join(",") ?? "",
+    receiverOf(node, node.body),
+  ].join(":");
   return {
     name,
     path,
@@ -138,10 +175,40 @@ function makeFunction(source: ts.SourceFile, path: string, name: string, node: t
     language,
     parameterCount: node.parameters.length,
     signature,
-    fingerprint: createHash("sha256").update(`${signature}\n${canonical}`).digest("hex"),
-    normalizedBody: canonical,
-    trivial: isTrivialFunction(body, node.parameters.length),
+    fingerprint: fingerprintOf(signature, canonical.structure),
+    normalizedBody: canonical.words,
+    trivial: isTrivialFunction(node.body),
   };
+}
+
+/** Matches `exports` and `module.exports`. */
+function isCommonJsExports(node: ts.Node): boolean {
+  if (ts.isIdentifier(node)) return node.text === "exports";
+  return ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "module" && node.name.text === "exports";
+}
+
+/** Collects top-level names exported separately from their declaration. */
+function separatelyExportedNames(source: ts.SourceFile): Set<string> {
+  const names = new Set<string>();
+  const add = (node: ts.Node | undefined): void => { if (node && ts.isIdentifier(node)) names.add(node.text); };
+  for (const statement of source.statements) {
+    if (ts.isExportDeclaration(statement) && !statement.moduleSpecifier && statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+      for (const element of statement.exportClause.elements) add(element.propertyName ?? element.name);
+    } else if (ts.isExportAssignment(statement)) add(statement.expression);
+    else if (ts.isExpressionStatement(statement) && ts.isBinaryExpression(statement.expression) && statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const { left, right } = statement.expression;
+      if (ts.isPropertyAccessExpression(left) && isCommonJsExports(left.expression)) add(right);
+      if (!isCommonJsExports(left)) continue;
+      add(right);
+      if (ts.isObjectLiteralExpression(right)) {
+        for (const property of right.properties) {
+          if (ts.isShorthandPropertyAssignment(property)) add(property.name);
+          if (ts.isPropertyAssignment(property)) add(property.initializer);
+        }
+      }
+    }
+  }
+  return names;
 }
 
 function methodName(node: ts.MethodDeclaration): string | undefined {
@@ -149,33 +216,40 @@ function methodName(node: ts.MethodDeclaration): string | undefined {
   return undefined;
 }
 
-function isPublicClassMethod(node: ts.MethodDeclaration): boolean {
+function isPublicClassMethod(node: ts.MethodDeclaration, exportedNames: Set<string>): boolean {
   if (hasModifier(node, ts.SyntaxKind.PrivateKeyword) || hasModifier(node, ts.SyntaxKind.ProtectedKeyword)) return false;
-  return ts.isClassDeclaration(node.parent) && hasModifier(node.parent, ts.SyntaxKind.ExportKeyword);
+  if (!ts.isClassDeclaration(node.parent)) return false;
+  return hasModifier(node.parent, ts.SyntaxKind.ExportKeyword) || (ts.isSourceFile(node.parent.parent) && exportedNames.has(node.parent.name?.text ?? ""));
 }
 
 export function extractTypeScript(path: string, text: string, language: "typescript" | "javascript" = "typescript"): ExtractedFile {
   const scriptKind = path.endsWith(".tsx") || path.endsWith(".jsx") ? (language === "javascript" ? ts.ScriptKind.JSX : ts.ScriptKind.TSX) : language === "javascript" ? ts.ScriptKind.JS : ts.ScriptKind.TS;
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind);
   const parseDiagnostics = (source as ts.SourceFile & { parseDiagnostics?: ts.Diagnostic[] }).parseDiagnostics ?? [];
-  const diagnostics: Diagnostic[] = parseDiagnostics.map((diagnostic: ts.Diagnostic) => ({
+  const diagnostics: Diagnostic[] = parseDiagnostics.slice(0, 1).map((diagnostic: ts.Diagnostic) => ({
     code: "TS_PARSE_ERROR",
     severity: "warning",
     path,
-    message: ts.flattenDiagnosticMessageText(diagnostic.messageText, " "),
+    message: `${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}${parseDiagnostics.length > 1 ? ` (and ${parseDiagnostics.length - 1} more syntax errors)` : ""}`,
   }));
+  const exportedNames = separatelyExportedNames(source);
   const functions: TypeScriptFunction[] = [];
   const visit = (node: ts.Node): void => {
     if (ts.isFunctionDeclaration(node) && node.name) {
-      const found = makeFunction(source, path, node.name.text, node, hasModifier(node, ts.SyntaxKind.ExportKeyword), language);
+      const found = makeFunction(source, path, node.name.text, node, hasModifier(node, ts.SyntaxKind.ExportKeyword) || (ts.isSourceFile(node.parent) && exportedNames.has(node.name.text)), language);
       if (found) functions.push(found);
     } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) {
-      const found = makeFunction(source, path, node.name.text, node.initializer, hasModifier(node.parent.parent, ts.SyntaxKind.ExportKeyword), language);
+      const statement = node.parent.parent;
+      const exported = hasModifier(statement, ts.SyntaxKind.ExportKeyword) || (ts.isSourceFile(statement.parent) && exportedNames.has(node.name.text));
+      const found = makeFunction(source, path, node.name.text, node.initializer, exported, language);
+      if (found) functions.push(found);
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left) && isCommonJsExports(node.left.expression) && (ts.isArrowFunction(node.right) || ts.isFunctionExpression(node.right))) {
+      const found = makeFunction(source, path, node.left.name.text, node.right, true, language);
       if (found) functions.push(found);
     } else if (ts.isMethodDeclaration(node)) {
       const name = methodName(node);
       if (name) {
-        const found = makeFunction(source, path, name, node, isPublicClassMethod(node), language);
+        const found = makeFunction(source, path, name, node, isPublicClassMethod(node, exportedNames), language);
         if (found) functions.push(found);
       }
     }
@@ -183,8 +257,4 @@ export function extractTypeScript(path: string, text: string, language: "typescr
   };
   visit(source);
   return { functions, diagnostics };
-}
-
-export function referenceOf(fn: TypeScriptFunction): SourceReference {
-  return { path: fn.path, name: fn.name, startLine: fn.startLine, endLine: fn.endLine };
 }

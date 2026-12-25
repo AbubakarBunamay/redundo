@@ -1,143 +1,156 @@
-import { createHash } from "node:crypto";
-import type { Diagnostic, FunctionCandidate, Language } from "../types";
+import type { Diagnostic, FunctionCandidate } from "../types";
+import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, splitParameters, tokensWithin, type TextLanguage, type Token } from "./lexer";
 
-interface Match { name: string; parameters: string; start: number; bodyStart: number; exported: boolean; prefix: string; }
+type BraceLanguage = Exclude<TextLanguage, "python">;
 
-function lineOf(text: string, position: number): number {
-  return text.slice(0, position).split("\n").length;
+// Each header stops at the opening parenthesis; parameters and return types are then read with balanced brackets.
+const HEADERS: Record<BraceLanguage, RegExp> = {
+  php: /(?<prefix>(?:\b(?:public|private|protected|static|final|abstract)\s+)*)\bfunction\s+(?:&\s*)?(?<name>[A-Za-z_]\w*)\s*\(/g,
+  c: /(?<=^|[;}\n])[^\S\n]*(?<prefix>(?:[A-Za-z_]\w*[\s*]+){1,10}?)(?<name>[A-Za-z_]\w*)\s*\(/g,
+  go: /(?<=^|\n)(?<prefix>func\s+(?:\([^)]*\)\s*)?)(?<name>[A-Za-z_]\w*)\s*(?:(?<generics>\[[^\]]*\])\s*)?\(/g,
+  rust: /(?<=^|[;{}\n])[^\S\n]*(?<prefix>(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*fn\s+)(?<name>[A-Za-z_]\w*)\s*(?:(?<generics><[^(){}]*>)\s*)?\(/g,
+  dart: /(?<=^|[;{}\n])[^\S\n]*(?<prefix>(?:(?:static|external)\s+)*(?:[A-Za-z_][\w.]*(?:<[^;{}()]*>)?\??\s+)?)(?<name>[A-Za-z_]\w*)\s*(?:(?<generics><[^;{}()]*>)\s*)?\(/g,
+};
+const TAILS: Record<BraceLanguage, RegExp> = {
+  php: /^\s*(:[^{;]+)?\{/,
+  c: /^\s*()\{/,
+  go: /^((?:interface\s*\{\s*\}|struct\s*\{\s*\}|[^{\n])*)\{/,
+  rust: /^([^{;]*)\{/,
+  dart: /^\s*((?:async\*?|sync\*)?)\s*(?:\{|=>)/,
+};
+const NOT_FUNCTIONS = new Set(["if", "for", "while", "switch", "catch", "return", "else", "do", "sizeof", "assert"]);
+const NOT_TYPES = /\b(?:return|else|await|new|throw|case|in|typedef|yield|goto)\b/;
+const SELF_REFERENCES = new Set(["this", "super", "self", "Self", "$this", "static", "parent"]);
+const DART_WORDS = new Set(("return if else for in while do switch case default break continue var final const late true false null new is as throw try catch on "
+  + "finally rethrow await async yield assert int double bool num void dynamic when required").split(" "));
+
+function parameterNameIndex(tokens: Token[], language: BraceLanguage): number {
+  const identifiers = tokens.map((token, index) => ({ token, index })).filter((item) => item.token.kind === "identifier");
+  if (language === "go") return identifiers[0]?.index ?? -1;
+  if (language === "rust") {
+    const colon = tokens.findIndex((token) => token.text === ":");
+    if (colon === -1) return tokens.findIndex((token) => token.text === "self");
+    const name = tokens[colon - 1];
+    return name?.kind === "identifier" && tokens.slice(0, colon - 1).every((token) => token.text === "mut") ? colon - 1 : -1;
+  }
+  const equals = tokens.findIndex((token) => token.text === "=");
+  const last = (equals === -1 ? tokens.length : equals) - 1;
+  if (tokens[last]?.kind !== "identifier") return -1;
+  return language === "php" && !tokens[last].text.startsWith("$") ? -1 : last;
 }
 
-function findBraceEnd(text: string, open: number): number | undefined {
+interface Owner { name: string; start: number; end: number; }
+
+/** Finds the types that own methods, since `this.x` means different things on different types. */
+function findOwners(masked: string, pairs: Map<number, number>): Owner[] {
+  const owners: Owner[] = [];
+  for (const match of masked.matchAll(/\b(?:impl|class|trait|extension|mixin|enum|interface)\b[^;{}]{0,1000}\{/g)) {
+    const start = match.index + match[0].length - 1;
+    const end = pairs.get(start);
+    if (end !== undefined) owners.push({ name: match[0].slice(0, -1).replace(/\s+/g, " ").trim(), start, end });
+  }
+  return owners;
+}
+
+/** Dart reads fields without `this`, so an unexplained lowercase name in a method may belong to its class. */
+function readsImplicitMember(tokens: Token[], parameters: string[]): boolean {
+  const known = new Set(parameters);
+  return tokens.some((token, index) => {
+    if (token.kind !== "identifier" || !/^[a-z_$]/.test(token.text) || DART_WORDS.has(token.text) || known.has(token.text)) return false;
+    const previous = tokens[index - 1];
+    const next = tokens[index + 1]?.text;
+    if (previous?.text === "." || previous?.text === "?.") return false;
+    if (next === ":" && (previous?.text === "(" || previous?.text === ",")) return false;
+    const declared = ["=", ";", "in"].includes(next ?? "") && previous?.kind === "identifier" && !["return", "await", "in", "throw", "yield", "else", "is", "as", "case"].includes(previous.text);
+    if (declared) known.add(token.text);
+    return !declared;
+  });
+}
+
+function arrowEnd(masked: string, start: number): number | undefined {
   let depth = 0;
-  let quote: string | undefined;
-  let lineComment = false;
-  let blockComment = false;
-  for (let index = open; index < text.length; index += 1) {
-    const current = text[index];
-    const next = text[index + 1];
-    if (lineComment) { if (current === "\n") lineComment = false; continue; }
-    if (blockComment) { if (current === "*" && next === "/") { blockComment = false; index += 1; } continue; }
-    if (quote) { if (current === "\\") { index += 1; continue; } if (current === quote) quote = undefined; continue; }
-    if (current === "/" && next === "/") { lineComment = true; index += 1; continue; }
-    if (current === "/" && next === "*") { blockComment = true; index += 1; continue; }
-    if (current === "\"" || current === "'" || current === "`") { quote = current; continue; }
-    if (current === "{") depth += 1;
-    if (current === "}" && --depth === 0) return index;
+  for (let index = start; index < masked.length; index += 1) {
+    if ("([{".includes(masked[index])) depth += 1;
+    if (")]}".includes(masked[index]) && --depth < 0) return undefined;
+    if (masked[index] === ";" && depth === 0) return index;
   }
   return undefined;
 }
 
-function splitParameters(value: string): string[] {
-  const result: string[] = [];
-  let start = 0;
-  let depth = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    if ("([{<".includes(value[index])) depth += 1;
-    if (")]}>".includes(value[index])) depth -= 1;
-    if (value[index] === "," && depth === 0) { result.push(value.slice(start, index).trim()); start = index + 1; }
-  }
-  if (value.slice(start).trim()) result.push(value.slice(start).trim());
-  return result;
-}
-
-function parameterName(parameter: string, language: "dart" | "php" | "c" | "rust" | "go"): string | undefined {
-  const value = parameter.replace(/^\.\.\./, "").trim();
-  if (language === "go") return /^([A-Za-z_]\w*)\b/.exec(value)?.[1];
-  if (language === "rust") {
-    if (/^(?:&\s*(?:'?[A-Za-z_]\w*)?\s*(?:mut\s+)?|mut\s+)?self\b/.test(value)) return "self";
-    return /^(?:mut\s+)?([A-Za-z_]\w*)\s*:/.exec(value)?.[1];
-  }
-  const match = /([A-Za-z_$][\w$]*)\s*(?:=[\s\S]*)?$/.exec(value);
-  return match?.[1];
-}
-
-function stripCommentsAndNormalize(value: string): string {
-  return value.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ").replace(/#[^\n]*/g, " ").replace(/\s+/g, " ").trim();
-}
-
-function canonicalBody(body: string, parameters: string[]): string {
-  const names = new Map(parameters.map((name, index) => [name, `__param_${index}`]));
-  const tokenized = body.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|([A-Za-z_$][\w$]*)/g, (whole, literal: string | undefined, identifier: string | undefined, offset: number, full: string) => {
-    if (literal || !identifier || !names.has(identifier)) return whole;
-    const before = full.slice(0, offset).trimEnd();
-    if (before.endsWith(".")) return identifier;
-    return names.get(identifier)!;
-  });
-  return stripCommentsAndNormalize(tokenized);
-}
-
-function matchesFor(language: Language, text: string): Match[] {
-  const patterns: RegExp[] = language === "php"
-    ? [/function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?::\s*[^\{]+)?\s*\{/g]
-    : language === "c"
-      ? [/(?:^|[;}]|\n)\s*((?:(?:static|inline|extern|const|unsigned|signed|long|short)\s+)*[A-Za-z_]\w*[\s*]+)([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/gm]
-      : language === "go"
-        ? [/\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:\([^)]*\)|[^\{\n]*)?\s*\{/g]
-        : language === "rust"
-          ? [/(?:^|\n)\s*((?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn)\s+([A-Za-z_]\w*)\s*(?:<[^>{}]*>)?\s*\(([^)]*)\)\s*(?:->\s*[^\{]+)?\s*\{/gm]
-          : [/(?:^|[;}]|\n)\s*(?:(?:async)\s+)?(?:[A-Za-z_<>{}\[\]?]+\s+)?([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/gm];
-  const matches: Match[] = [];
-  for (const pattern of patterns) {
-    for (const match of text.matchAll(pattern)) {
-      const name = language === "c" ? match[2] : language === "rust" ? match[2] : match[1];
-      const parameters = language === "c" ? match[3] : language === "rust" ? match[3] : match[2];
-      if (!name || parameters === undefined || ["if", "for", "while", "switch", "catch"].includes(name)) continue;
-      const start = match.index ?? 0;
-      const bodyStart = start + match[0].lastIndexOf("{");
-      const exported = language === "c"
-        ? !/\bstatic\b/.test(match[0])
-        : language === "go"
-          ? /^[A-Z]/.test(name)
-          : language === "rust"
-            ? /\bpub(?:\s*\(|\s)/.test(match[1])
-            : true;
-      matches.push({ name, parameters, start, bodyStart, exported, prefix: match[0] });
-    }
-  }
-  return matches.sort((left, right) => left.start - right.start);
-}
-
-export function extractTextFunctions(path: string, text: string, language: "dart" | "php" | "c" | "rust" | "go"): { functions: FunctionCandidate[]; diagnostics: Diagnostic[] } {
+export function extractTextFunctions(path: string, text: string, language: BraceLanguage): { functions: FunctionCandidate[]; diagnostics: Diagnostic[] } {
   const functions: FunctionCandidate[] = [];
   const diagnostics: Diagnostic[] = [];
-  for (const match of matchesFor(language, text)) {
-    const end = findBraceEnd(text, match.bodyStart);
+  const tokens = lex(text, language);
+  const masked = maskSource(text, tokens);
+  const lineOf = lineCounter(text);
+  const pairs = bracketPairs(masked);
+  let previousEnd = -1;
+  const within = (from: number, to: number): Token[] => tokensWithin(tokens, from, to);
+  let owners: Owner[] | undefined;
+  const ownerOf = (position: number): string => (owners ??= findOwners(masked, pairs)).filter((owner) => owner.start < position && owner.end > position).at(-1)?.name ?? "";
+  for (const match of masked.matchAll(HEADERS[language])) {
+    const { name, prefix = "", generics = "" } = match.groups as { name: string; prefix?: string; generics?: string };
+    if (NOT_FUNCTIONS.has(name) || NOT_TYPES.test(prefix)) continue;
+    const start = match.index + (match[0].length - match[0].trimStart().length);
+    // A function inside another function is not reachable from elsewhere.
+    if (start < previousEnd) continue;
+    const open = match.index + match[0].length - 1;
+    const close = pairs.get(open);
+    if (close === undefined) continue;
+    const tail = TAILS[language].exec(masked.slice(close + 1, close + 2000));
+    if (!tail) continue;
+    const bodyStart = close + 1 + tail[0].length;
+    const arrow = tail[0].endsWith("=>");
+    const end = arrow ? arrowEnd(masked, bodyStart) : pairs.get(bodyStart - 1);
     if (end === undefined) {
-      diagnostics.push({ code: "UNBALANCED_FUNCTION", severity: "warning", path, message: `Skipped ${match.name}; could not find its closing brace.` });
+      diagnostics.push({ code: "UNBALANCED_FUNCTION", severity: "warning", path, message: `Skipped ${name}; could not find the end of its body.` });
       continue;
     }
-    const parameters = splitParameters(match.parameters);
-    const names = parameters.length === 0 ? [] : parameters.map((parameter) => parameterName(parameter, language));
-    if (names.some((name) => !name)) {
-      diagnostics.push({ code: "UNSUPPORTED_PARAMETERS", severity: "info", path, message: `Skipped ${match.name}; only simple named parameters are supported by the ${language} adapter.` });
+    previousEnd = end;
+    const parameters = splitParameters(within(open + 1, close)).filter((parameter) => !(language === "c" && parameter.length === 1 && parameter[0].text === "void"));
+    const receiver = language === "go" ? /\(([^)]*)\)/.exec(prefix)?.[1] : undefined;
+    if (receiver) parameters.unshift(lex(receiver, "go"));
+    const nameIndexes = parameters.map((parameter) => parameterNameIndex(parameter, language));
+    if (nameIndexes.includes(-1)) {
+      diagnostics.push({ code: "UNSUPPORTED_PARAMETERS", severity: "info", path, message: `Skipped ${name}; only simple named parameters are supported by the ${language} adapter.` });
       continue;
     }
-    const parameterNames = names as string[];
-    const body = text.slice(match.bodyStart + 1, end);
-    const normalizedBody = canonicalBody(body, parameterNames);
-    const parameterShapes = parameters.map((parameter) => {
-      const withoutName = language === "go"
-        ? parameter.replace(/^[A-Za-z_]\w*\s+/, "")
-        : language === "rust"
-          ? parameter.replace(/^(?:&\s*(?:'?[A-Za-z_]\w*)?\s*(?:mut\s+)?|mut\s+)?([A-Za-z_]\w*)\s*:\s*/, "")
-          : parameter.replace(/([A-Za-z_$][\w$]*)\s*(?:=[\s\S]*)?$/, "").replace(/^\.\.\./, "rest");
-      return stripCommentsAndNormalize(withoutName);
-    });
-    const signature = `${parameterNames.length}:${parameterShapes.join(",")}:${language}`;
+    if (language === "c" && /^[ \t]*#/m.test(masked.slice(bodyStart, end))) {
+      diagnostics.push({ code: "UNSUPPORTED_PREPROCESSOR", severity: "info", path, message: `Skipped ${name}; its body depends on preprocessor directives.` });
+      continue;
+    }
+    const parameterNames = parameters.map((parameter, index) => parameter[nameIndexes[index]].text);
+    const shapes = parameters.map((parameter, index) => joinTokens(parameter.map((token, position) => position === nameIndexes[index] ? { ...token, text: "_" } : token)));
+    const inner = within(bodyStart, end);
+    const renamed = renameParameters(inner, parameterNames, language);
+    const position = { start: bodyStart, end: bodyStart };
+    const body: Token[] = arrow
+      ? [{ kind: "identifier", text: "return", ...position }, ...renamed, { kind: "operator", text: ";", ...position }]
+      : renamed;
+    const normalizedBody = joinTokens(body);
+    const returnType = [language === "c" || language === "dart" ? prefix : "", tail[1] ?? ""].join(" ").replace(/\b(?:static|inline|extern|external)\b/g, "").replace(/\s+/g, " ").trim();
+    const usesOwner = [...inner, ...lex(`${shapes.join(" ")} ${returnType}`, language)].some((token) => SELF_REFERENCES.has(token.text))
+      || (language === "dart" && readsImplicitMember(inner, parameterNames));
+    const modifiers = language === "rust" ? (prefix.match(/\b(?:async|unsafe|const)\b/g) ?? []).join(" ") : "";
+    const signature = [parameters.length, shapes.join(","), returnType, generics, modifiers, usesOwner ? ownerOf(start) : "", language].join(":");
+    const visible = language === "c" ? !/\bstatic\b/.test(prefix)
+      : language === "go" ? /^[A-Z]/.test(name)
+        : language === "rust" ? /^pub\b/.test(prefix.trim())
+          : !/\b(?:private|protected)\b/.test(prefix);
     functions.push({
-      name: match.name,
+      name,
       path,
-      startLine: lineOf(text, match.start),
-      endLine: lineOf(text, end),
-      start: match.start,
+      startLine: lineOf(start),
+      endLine: lineOf(end),
+      start,
       end,
-      exported: match.exported && !match.name.startsWith("_"),
+      exported: visible && !name.startsWith("_"),
       language,
-      parameterCount: parameterNames.length,
+      parameterCount: parameters.length,
       signature,
-      fingerprint: createHash("sha256").update(`${signature}\n${normalizedBody}`).digest("hex"),
+      fingerprint: fingerprintOf(signature, normalizedBody),
       normalizedBody,
-      trivial: parameterNames.length === 0 && normalizedBody.length < 20 || /^return\s+[A-Za-z_$][\w$]*\s*;?$/.test(normalizedBody),
+      trivial: isTrivialBody(body),
     });
   }
   return { functions, diagnostics };

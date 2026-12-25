@@ -3,6 +3,8 @@
 Date: 2026-12-13
 Project version: `0.1.0`
 
+This report records the `0.1.0` pilot. The synthetic pilot was rerun for `0.2.0` on 2026-12-25 and passed `7/7`. The application pilots have not been repeated, and a later audit found that `0.1.0` could report different functions as exact matches, so its application findings should be read with that in mind.
+
 ## Scope
 
 This was an end-to-end local pilot. The pilot creates disposable Git repositories, commits realistic source files, runs the compiled CLI as a separate process, and removes the repositories after each scenario. It does not modify the project repository or require a network service.

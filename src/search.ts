@@ -1,69 +1,66 @@
-import { assertGitRepository, listIndexPaths, listSnapshotPaths, readIndexSnapshot, readSnapshot, resolveCommit } from "./git";
-import { extractSource, languageForPath } from "./languages";
-import type { Diagnostic, FindReport, FunctionCandidate, SearchResult } from "./types";
+import { selectPaths } from "./config";
+import { assertGitRepository, commitSnapshot, indexSnapshot, resolveCommit } from "./git";
+import { compareText } from "./order";
+import { errorDiagnostic, loadConfig } from "./scanner";
+import { extractSnapshot } from "./source";
+import type { FindReport, FunctionCandidate, SearchResult } from "./types";
 
-const DEFAULT_EXCLUDED = ["node_modules/", "vendor/", "dist/", "build/", "coverage/", ".git/", ".generated."];
+const MAX_RESULTS = 20;
 
-function tokens(value: string): string[] { return value.toLowerCase().split(/[^a-z0-9_$]+/).filter(Boolean); }
-
-function rank(candidate: FunctionCandidate, queryTokens: string[]): { score: number; reason: string } {
-  const nameTokens = tokens(candidate.name);
-  const pathTokens = tokens(candidate.path);
-  const bodyTokens = tokens(`${candidate.normalizedBody} ${candidate.signature}`);
-  let score = 0;
-  const reasons: string[] = [];
-  for (const token of queryTokens) {
-    if (nameTokens.includes(token)) { score += 0.6; reasons.push("name"); }
-    else if (nameTokens.some((name) => name.includes(token) || token.includes(name))) { score += 0.4; reasons.push("name variant"); }
-    else if (pathTokens.includes(token)) { score += 0.3; reasons.push("path"); }
-    else if (bodyTokens.includes(token)) { score += 0.1; reasons.push("implementation"); }
-  }
-  const normalized = Math.min(1, score / Math.max(queryTokens.length * 0.6, 0.6));
-  return { score: normalized, reason: [...new Set(reasons)].join(", ") || "supported helper" };
+/** Splits text into lowercase words, including the words inside camelCase and snake_case names. */
+export function words(value: string): string[] {
+  return value
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2")
+    .replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
 }
 
-function isExcluded(path: string, excluded: string[]): boolean { return excluded.some((pattern) => pattern.endsWith("/") ? path.split("/").includes(pattern.slice(0, -1)) : path.includes(pattern)); }
+/** Treats short inflections as the same word, such as "format" and "formatted", but not "a" and "cat". */
+function isVariant(left: string, right: string): boolean {
+  const [short, long] = left.length <= right.length ? [left, right] : [right, left];
+  return short.length >= 3 && long.includes(short);
+}
 
-function searchSources(paths: string[], read: (path: string) => { path: string; text: string } | undefined, query: string, excluded: string[], maxFileBytes: number): SearchResult[] {
-  const queryTokens = tokens(query);
-  const results: SearchResult[] = [];
-  for (const path of paths.filter((candidate) => languageForPath(candidate) && !isExcluded(candidate, excluded)).sort()) {
-    const source = read(path);
-    if (!source) continue;
-    if (Buffer.byteLength(source.text, "utf8") > maxFileBytes) continue;
-    const extracted = extractSource(path, source.text);
-    for (const candidate of extracted.functions.filter((fn) => fn.exported)) {
-      const ranked = rank(candidate, queryTokens);
-      if (ranked.score <= 0) continue;
-      results.push({ language: candidate.language, path: candidate.path, name: candidate.name, startLine: candidate.startLine, endLine: candidate.endLine, score: Number(ranked.score.toFixed(4)), reason: ranked.reason });
-    }
+function rank(candidate: FunctionCandidate, query: string[]): { score: number; reason: string } {
+  const name = words(candidate.name);
+  const path = words(candidate.path);
+  const body = new Set(words(`${candidate.normalizedBody} ${candidate.signature}`));
+  let score = 0;
+  const reasons = new Set<string>();
+  for (const word of query) {
+    if (name.includes(word)) { score += 0.6; reasons.add("name"); }
+    else if (name.some((part) => isVariant(part, word))) { score += 0.4; reasons.add("name variant"); }
+    else if (path.includes(word)) { score += 0.3; reasons.add("path"); }
+    else if (body.has(word)) { score += 0.1; reasons.add("implementation"); }
   }
-  return results.sort((left, right) => right.score - left.score || `${left.path}\0${left.name}\0${left.startLine}`.localeCompare(`${right.path}\0${right.name}\0${right.startLine}`)).slice(0, 20);
+  return { score: Number((score / (query.length * 0.6)).toFixed(4)), reason: [...reasons].join(", ") };
 }
 
 export function findHelpers(cwd: string, query: string, requestedRef = "HEAD", staged = false): FindReport {
-  const diagnostics: Diagnostic[] = [];
-  const report: FindReport = { schemaVersion: 1, status: "complete", ref: { requested: staged ? "INDEX" : requestedRef }, query, diagnostics, results: [] };
+  const report: FindReport = { schemaVersion: 1, status: "complete", ref: { requested: staged ? "INDEX" : requestedRef }, query, diagnostics: [], results: [] };
   try {
     assertGitRepository(cwd);
-    const resolved = staged ? undefined : resolveCommit(cwd, requestedRef);
-    const paths = staged ? listIndexPaths(cwd) : listSnapshotPaths(cwd, resolved!);
-    const commit = resolved;
-    if (commit) report.ref.commit = commit;
-    const configSource = staged ? readIndexSnapshot(cwd, ".redundo.json") : readSnapshot(cwd, resolved!, ".redundo.json");
-    let excluded = DEFAULT_EXCLUDED;
-    let maxFileBytes = 512 * 1024;
-    if (configSource) {
-      try {
-        const config = JSON.parse(configSource.text) as { excludedPaths?: unknown; maxFileBytes?: unknown };
-        if (Array.isArray(config.excludedPaths) && config.excludedPaths.every((value) => typeof value === "string")) excluded = config.excludedPaths as string[];
-        if (typeof config.maxFileBytes === "number" && config.maxFileBytes > 0 && config.maxFileBytes <= 10 * 1024 * 1024) maxFileBytes = config.maxFileBytes;
-      } catch { diagnostics.push({ code: "INVALID_CONFIG", severity: "warning", path: ".redundo.json", message: "Could not parse .redundo.json; using search defaults." }); }
+    const queryWords = [...new Set(words(query))];
+    if (!staged) report.ref.commit = resolveCommit(cwd, requestedRef);
+    const snapshot = report.ref.commit ? commitSnapshot(cwd, report.ref.commit) : indexSnapshot(cwd);
+    const config = loadConfig(cwd, snapshot, report.diagnostics);
+    const paths = selectPaths([...snapshot.keys()], config, report.diagnostics);
+    const functions = extractSnapshot(cwd, snapshot, paths, config.maxFileBytes, report.diagnostics);
+    if (report.diagnostics.some((diagnostic) => diagnostic.code === "SNAPSHOT_READ_ERROR")) report.status = "incomplete";
+    const results: SearchResult[] = [];
+    for (const candidate of [...functions.values()].flat()) {
+      if (!candidate.exported || queryWords.length === 0) continue;
+      const { score, reason } = rank(candidate, queryWords);
+      if (score > 0) results.push({ language: candidate.language, path: candidate.path, name: candidate.name, startLine: candidate.startLine, endLine: candidate.endLine, score, reason });
     }
-    report.results = searchSources(paths, (path) => staged ? readIndexSnapshot(cwd, path) : readSnapshot(cwd, resolved!, path), query, excluded, maxFileBytes);
+    report.results = results
+      .sort((left, right) => right.score - left.score || compareText(left.path, right.path) || left.startLine - right.startLine || compareText(left.name, right.name))
+      .slice(0, MAX_RESULTS);
   } catch (error) {
     report.status = "incomplete";
-    diagnostics.push({ code: "SEARCH_ERROR", severity: "error", message: error instanceof Error ? error.message : String(error) });
+    report.diagnostics.push(errorDiagnostic(error, "SEARCH_ERROR"));
   }
   return report;
 }

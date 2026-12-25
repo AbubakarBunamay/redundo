@@ -61,11 +61,6 @@ export interface ScanReport {
   findings: Finding[];
 }
 
-export interface SourceFile {
-  path: string;
-  text: string;
-}
-
 export interface ChangedRange {
   startLine: number;
   endLine: number;

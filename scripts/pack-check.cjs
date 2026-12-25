@@ -18,8 +18,11 @@ if (reportStart < 0) throw new Error("npm pack did not return a JSON report.");
 
 const report = JSON.parse(result.stdout.slice(reportStart));
 const files = new Set(report[0]?.files?.map((entry) => entry.path) ?? []);
-const required = ["README.md", "LICENSE", "package.json", "assets/logo.svg", "assets/logo-dark.svg"];
+const required = ["README.md", "LICENSE", "package.json", "dist/src/cli.js", "assets/logo.svg", "assets/logo-dark.svg"];
 const missing = required.filter((path) => !files.has(path));
 if (missing.length > 0) throw new Error(`Package is missing: ${missing.join(", ")}`);
+
+const unexpected = [...files].filter((path) => /^(?:src|test|evaluation|dist\/test|dist\/src\/evaluation)\/|\.map$/.test(path));
+if (unexpected.length > 0) throw new Error(`Package contains development files: ${unexpected.join(", ")}`);
 
 process.stdout.write(`package check: ${files.size} files, ${report[0].filename}\n`);

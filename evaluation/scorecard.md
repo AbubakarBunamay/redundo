@@ -2,7 +2,7 @@
 
 | Measure | Result | Evidence | Status |
 | --- | --- | --- | --- |
-| Deterministic automated cases | 17 passing tests | `npm test` | Pass |
+| Deterministic automated cases | 86 passing tests | `npm test` | Pass |
 | Synthetic positive duplicate | Detected with head-side locations | `test/fixtures/positive` | Pass |
 | Synthetic negative behavior change | No finding | `test/fixtures/negative` | Pass |
 | Staged/index isolation | Tested with unstaged divergence | integration suite | Pass |
@@ -12,7 +12,7 @@
 | Local end-to-end pilot | 7 pilot scenarios passing | `evaluation/pilot-report.md`, `npm run pilot` | Pass |
 | Production pilot precision/recall | Not measured | No production repository or labels supplied | Pending |
 | Agent discovery | Not measured across fresh sessions | No pilot task supplied | Pending |
-| Cross-platform CI | Workflow template present; local Linux run only | `.github/workflows/redundo.yml` | Pending |
+| Cross-platform CI | Linux, macOS, and Windows passed for 0.1.0; 0.2.0 has only run locally on Linux | `.github/workflows/ci.yml` | Pending |
 | Repository location portability | Scans from a repository subdirectory; worktree-compatible Git detection | integration suite | Pass |
 
 The evaluation command treats an absent labeled repository as pending and exits non-zero. This keeps the release gate honest while leaving production precision/recall as an explicit evidence task.

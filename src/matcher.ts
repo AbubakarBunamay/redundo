@@ -1,5 +1,5 @@
-import type { Finding } from "./types";
-import type { FunctionCandidate } from "./types";
+import type { Finding, FunctionCandidate } from "./types";
+import { compareText } from "./order";
 
 function referenceOf(fn: FunctionCandidate) {
   return { path: fn.path, name: fn.name, startLine: fn.startLine, endLine: fn.endLine };
@@ -29,7 +29,7 @@ export function findMatches(target: FunctionCandidate, existing: FunctionCandida
 }
 
 function compareCandidates(left: FunctionCandidate, right: FunctionCandidate): number {
-  return `${left.path}\0${left.name}\0${left.startLine}`.localeCompare(`${right.path}\0${right.name}\0${right.startLine}`);
+  return compareText(left.path, right.path) || left.startLine - right.startLine || compareText(left.name, right.name);
 }
 
 function makeFinding(target: FunctionCandidate, match: FunctionCandidate, matchKind: "exact" | "near", score: number, differences: string[] = []): Finding {

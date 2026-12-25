@@ -1,7 +1,7 @@
 {
   "name": "redundo",
-  "version": "0.1.0",
-  "description": "Find the code you already wrote.",
+  "version": "0.2.0",
+  "description": "Find the code you already wrote. A read-only, Git-aware CLI that spots duplicate helper functions before you merge them.",
   "author": "Abubakar Bunamay",
   "license": "MIT",
   "repository": {
@@ -21,16 +21,19 @@
   },
   "files": [
     "dist/src",
+    "!dist/src/evaluation",
+    "!dist/**/*.map",
+    "!dist/**/*.d.ts",
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
-    "CONTRIBUTING.md",
-    "SECURITY.md",
-    "assets"
+    "assets/logo.svg",
+    "assets/logo-dark.svg"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "check": "tsc -p tsconfig.json --noEmit",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean --silent && tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit --noUnusedLocals",
     "test": "npm run build --silent && node scripts/run-tests.cjs dist/test/unit dist/test/integration",
     "pilot": "npm run build --silent && node scripts/run-tests.cjs dist/test/pilot",
     "evaluate": "npm run build && node dist/src/evaluation/replay.js",
@@ -44,5 +47,16 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0"
-  }
+  },
+  "keywords": [
+    "duplicate-code",
+    "code-reuse",
+    "static-analysis",
+    "code-review",
+    "git",
+    "cli",
+    "typescript",
+    "python",
+    "coding-agents"
+  ]
 }

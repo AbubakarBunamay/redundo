@@ -1,99 +1,119 @@
-import { createHash } from "node:crypto";
 import type { Diagnostic, FunctionCandidate } from "../types";
+import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, splitParameters, tokensWithin, type Token } from "./lexer";
 
-function lineOf(text: string, position: number): number {
-  return text.slice(0, position).split("\n").length;
+function bodyEnd(masked: string, bodyStart: number): number | undefined {
+  let cursor = bodyStart;
+  let last: number | undefined;
+  let depth = 0;
+  while (cursor < masked.length) {
+    const lineEnd = masked.indexOf("\n", cursor);
+    const end = lineEnd === -1 ? masked.length : lineEnd;
+    const line = masked.slice(cursor, end);
+    if (line.trim()) {
+      if (depth === 0 && !/^[ \t]/.test(line)) break;
+      last = cursor + line.trimEnd().length;
+      for (const character of line) {
+        if ("([{".includes(character)) depth += 1;
+        if (")]}".includes(character)) depth = Math.max(0, depth - 1);
+      }
+    }
+    cursor = end + 1;
+  }
+  return last;
 }
 
-function splitParameters(value: string): string[] {
-  const result: string[] = [];
-  let start = 0;
+/** Adds tokens for line breaks and block depth, because both carry meaning in Python. */
+function withLayout(text: string, tokens: Token[]): Token[] {
+  const result: Token[] = [];
+  const indents: number[] = [];
   let depth = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    if ("([{<".includes(value[index])) depth += 1;
-    if (")]}>".includes(value[index])) depth -= 1;
-    if (value[index] === "," && depth === 0) { result.push(value.slice(start, index).trim()); start = index + 1; }
+  let previousEnd: number | undefined;
+  for (const token of tokens) {
+    const gap = previousEnd === undefined ? "" : text.slice(previousEnd, token.start);
+    const continued = /\\\r?\n/.test(gap);
+    if (depth === 0 && !continued && (previousEnd === undefined || gap.includes("\n"))) {
+      const lineStart = text.lastIndexOf("\n", token.start - 1) + 1;
+      const width = token.start - lineStart;
+      while (indents.length > 0 && indents[indents.length - 1] > width) indents.pop();
+      if (indents.length === 0 || indents[indents.length - 1] < width) indents.push(width);
+      result.push({ kind: "layout", text: `\n${indents.length}`, start: token.start, end: token.start });
+    }
+    if (["(", "[", "{"].includes(token.text)) depth += 1;
+    if ([")", "]", "}"].includes(token.text)) depth -= 1;
+    result.push(token);
+    previousEnd = token.end;
   }
-  if (value.slice(start).trim()) result.push(value.slice(start).trim());
   return result;
 }
 
-function parameterName(parameter: string): string | undefined {
-  return /^(?:\*{0,2})([A-Za-z_]\w*)/.exec(parameter.trim())?.[1];
+function withoutDocstring(tokens: Token[]): Token[] {
+  const documented = tokens[0]?.kind === "layout" && tokens[1]?.kind === "string" && !/^[bBfF]/.test(tokens[1].text) && tokens[2]?.kind === "layout";
+  return documented ? tokens.slice(2) : tokens;
 }
 
-function stripCommentsAndNormalize(value: string): string {
-  return value.replace(/#[^\n]*/g, " ").replace(/\s+/g, " ").trim();
-}
-
-function canonicalBody(body: string, parameters: string[]): string {
-  const names = new Map(parameters.map((name, index) => [name, `__param_${index}`]));
-  const tokenized = body.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|([A-Za-z_]\w*)/g, (whole, literal: string | undefined, identifier: string | undefined, offset: number, full: string) => {
-    if (literal || !identifier || !names.has(identifier)) return whole;
-    const before = full.slice(0, offset).trimEnd();
-    if (before.endsWith(".")) return identifier;
-    return names.get(identifier)!;
-  });
-  return stripCommentsAndNormalize(tokenized);
-}
-
-function bodyEnd(text: string, bodyStart: number, definitionIndent: number): number | undefined {
-  let cursor = bodyStart;
-  let lastBodyEnd: number | undefined;
-  while (cursor < text.length) {
-    const lineEnd = text.indexOf("\n", cursor);
-    const end = lineEnd === -1 ? text.length : lineEnd;
-    const line = text.slice(cursor, end);
-    const indentation = line.match(/^[ \t]*/)?.[0].length ?? 0;
-    if (line.trim() && indentation <= definitionIndent) break;
-    if (line.trim()) lastBodyEnd = end;
-    cursor = lineEnd === -1 ? text.length : lineEnd + 1;
+function decoratorsBefore(text: string, start: number): string {
+  const decorators: string[] = [];
+  let lineStart = start;
+  while (lineStart > 0) {
+    const previous = text.lastIndexOf("\n", lineStart - 2) + 1;
+    if (text[previous] !== "@") break;
+    decorators.unshift(text.slice(previous, lineStart).trim());
+    lineStart = previous;
   }
-  return lastBodyEnd;
+  return decorators.join(" ");
 }
 
 export function extractPythonFunctions(path: string, text: string): { functions: FunctionCandidate[]; diagnostics: Diagnostic[] } {
   const functions: FunctionCandidate[] = [];
   const diagnostics: Diagnostic[] = [];
-  const pattern = /^(\s*)(?:(?:async)\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*[^:]+)?\s*:\s*(?:#.*)?$/gm;
-  for (const match of text.matchAll(pattern)) {
-    const indent = match[1]?.length ?? 0;
+  const tokens = lex(text, "python");
+  const masked = maskSource(text, tokens);
+  const lineOf = lineCounter(text);
+  const pairs = bracketPairs(masked);
+  for (const match of masked.matchAll(/^(async[ \t]+)?def[ \t]+([\p{L}_][\p{L}\p{N}_]*)[ \t]*(\[[^\]]*\])?[ \t]*\(/gmu)) {
     const name = match[2];
-    const parameterText = match[3] ?? "";
-    if (!name || indent !== 0 || name.startsWith("_")) continue;
-    const start = match.index ?? 0;
-    const headerEnd = start + match[0].length;
-    const bodyStart = text[headerEnd] === "\n" ? headerEnd + 1 : headerEnd;
-    const end = bodyEnd(text, bodyStart, indent);
+    if (name.startsWith("_")) continue;
+    const start = match.index;
+    const open = start + match[0].length - 1;
+    const close = pairs.get(open);
+    const tail = close === undefined ? undefined : /^\s*(->[^\n]*?)?\s*:(?=[ \t]*(?:\r?\n|\S|$))/.exec(masked.slice(close + 1, close + 2000));
+    if (close === undefined || !tail) {
+      diagnostics.push({ code: "UNSUPPORTED_SIGNATURE", severity: "info", path, message: `Skipped ${name}; its signature is outside the supported Python subset.` });
+      continue;
+    }
+    const headerEnd = close + 1 + tail[0].length;
+    const lineEnd = masked.indexOf("\n", headerEnd);
+    const sameLine = masked.slice(headerEnd, lineEnd === -1 ? undefined : lineEnd);
+    const end = sameLine.trim() ? headerEnd + sameLine.trimEnd().length : bodyEnd(masked, lineEnd === -1 ? masked.length : lineEnd + 1);
     if (end === undefined) {
       diagnostics.push({ code: "UNBALANCED_FUNCTION", severity: "warning", path, message: `Skipped ${name}; could not find an indented function body.` });
       continue;
     }
-    const parameters = splitParameters(parameterText);
-    const names = parameters.length === 0 ? [] : parameters.map(parameterName);
-    if (names.some((value) => !value)) {
-      diagnostics.push({ code: "UNSUPPORTED_PARAMETERS", severity: "info", path, message: `Skipped ${name}; only simple Python parameters are supported by the python adapter.` });
-      continue;
-    }
-    const parameterNames = names as string[];
-    const body = text.slice(bodyStart, end);
-    const normalizedBody = canonicalBody(body, parameterNames);
-    const parameterShapes = parameters.map((parameter) => parameter.replace(/^(\*{0,2})[A-Za-z_]\w*\s*(?::\s*)?/, "$1").replace(/\s+/g, " ").trim());
-    const signature = `${parameterNames.length}:${parameterShapes.join(",")}:python`;
+    const parameterNames: string[] = [];
+    const shapes = splitParameters(tokensWithin(tokens, open + 1, close)).map((parameter) => {
+      const nameIndex = parameter[0]?.text === "*" || parameter[0]?.text === "**" ? 1 : 0;
+      if (parameter[nameIndex]?.kind !== "identifier") return joinTokens(parameter);
+      parameterNames.push(parameter[nameIndex].text);
+      return joinTokens(parameter.map((token, index) => index === nameIndex ? { ...token, text: "_" } : token));
+    });
+    const body = tokensWithin(tokens, headerEnd, end);
+    const laidOut = withoutDocstring(renameParameters(withLayout(text, body), parameterNames, "python"));
+    const returnType = joinTokens(lex(tail[1] ? text.slice(close + 1, headerEnd - 1) : "", "python"));
+    const signature = [parameterNames.length, shapes.join(","), returnType, match[1] ? "async" : "sync", decoratorsBefore(text, start), "python"].join(":");
     functions.push({
       name,
       path,
-      startLine: lineOf(text, start),
-      endLine: lineOf(text, end),
+      startLine: lineOf(start),
+      endLine: lineOf(end - 1),
       start,
       end,
       exported: true,
       language: "python",
       parameterCount: parameterNames.length,
       signature,
-      fingerprint: createHash("sha256").update(`${signature}\n${normalizedBody}`).digest("hex"),
-      normalizedBody,
-      trivial: parameterNames.length === 0 && normalizedBody.length < 20 || /^return\s+[A-Za-z_]\w*\s*$/.test(normalizedBody),
+      fingerprint: fingerprintOf(signature, joinTokens(laidOut)),
+      normalizedBody: joinTokens(laidOut.filter((token) => token.kind !== "layout")),
+      trivial: isTrivialBody(laidOut) || laidOut.filter((token) => token.kind !== "layout").every((token) => token.text === "pass"),
     });
   }
   return { functions, diagnostics };

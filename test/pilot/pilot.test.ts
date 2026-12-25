@@ -99,10 +99,10 @@ test("pilot: real Git workflows produce deterministic, scoped findings", () => {
       "scripts/checkout.py:clean_email->normalize_email",
       "src/checkout.c:clean_c->normalize_c",
       "src/checkout.php:cleanPhp->normalizePhp",
-      "src/checkout/email_tools.ts:clean->normalize",
       "src/checkout/email.go:CleanEmail->NormalizeEmail",
       "src/checkout/email.py:clean_email->normalize_email",
       "src/checkout/email.rs:clean_email->normalize_email",
+      "src/checkout/email_tools.ts:clean->normalize",
       "src/checkout/form.ts:cleanEmail->normalizeEmail",
       "src/checkout/legacy.js:cleanSlug->normalizeSlug",
       "src/checkout/phone.ts:cleanPhone->normalizePhone",
@@ -262,5 +262,5 @@ test("pilot: deleted supported files do not make a scan incomplete", () => {
 test("pilot: the installed package starts outside a repository", () => {
   const packageJson = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf8")) as { name: string; version: string };
   assert.equal(packageJson.name, "redundo");
-  assert.match(packageJson.version, /^0\.1\./);
+  assert.match(packageJson.version, /^\d+\.\d+\.\d+/);
 });
