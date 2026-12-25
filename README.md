@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">
-    <img src="assets/logo.svg" alt="Redundo" width="420">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AbubakarBunamay/redundo/main/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AbubakarBunamay/redundo/main/assets/logo.svg">
+    <img src="https://raw.githubusercontent.com/AbubakarBunamay/redundo/main/assets/logo.svg" alt="Redundo" width="420">
   </picture>
 </p>
 
@@ -15,15 +15,31 @@ Redundo is a local, read-only advisory scanner. It compares Git snapshots, ident
 
 Status: `0.2.0` technical preview. Findings are advisory and require human review.
 
+## Example
+
+A branch adds `cleanCustomerEmail`, but the project already has the same helper under another name:
+
+```text
+$ redundo scan --base main
+Redundo: 1 possible reuse suggestion
+
+src/checkout/customer.ts:1  cleanCustomerEmail
+  Possible reuse: src/users/email.ts:1  normalizeEmail
+  Evidence: Same canonical function body after supported parameter renaming; review types, imports, side effects, and requirements before reusing.
+```
+
 ## Install
 
-Redundo requires Node.js 20 or newer and Git. Build and install it from source:
+Redundo requires Node.js 20 or newer and Git.
 
 ```sh
-git clone https://github.com/AbubakarBunamay/redundo.git
-cd redundo
-npm ci
-npm install -g .
+npm install -g redundo
+```
+
+Or run it once without installing:
+
+```sh
+npx redundo scan --base origin/main
 ```
 
 It reads the target repository's Git history and never installs or runs the target project's dependencies.
@@ -116,7 +132,16 @@ Scan reports contain `schemaVersion`, `status`, `baseline`, `head`, `diagnostics
 
 ## GitHub Actions
 
-`.github/workflows/redundo.yml` is an advisory workflow for this repository. It checks out full history, builds the scanner, scans a pull request revision, and uploads one bounded JSON artifact. It requests read-only contents permission and does not execute project build steps or repository configuration. To use Redundo in another repository, check out this repository as a second read-only checkout and invoke `dist/src/cli.js` against the target checkout.
+`.github/workflows/redundo.yml` is an advisory workflow for this repository. It checks out full history, builds the scanner, scans a pull request revision, and uploads one bounded JSON artifact. It requests read-only contents permission and does not execute project build steps or repository configuration.
+
+To use Redundo in another repository, check out the full history (`fetch-depth: 0`) and add this step to a `pull_request` workflow:
+
+```yaml
+- name: Look for reusable helpers
+  env:
+    BASE: ${{ github.event.pull_request.base.sha }}
+  run: npx --yes redundo@0.2.0 scan --base "$BASE"
+```
 
 ## Evaluation and release status
 
