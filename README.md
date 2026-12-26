@@ -110,7 +110,7 @@ The near matcher uses deterministic token overlap with a conservative threshold 
 | PHP | `.php` | Named functions and non-private methods with simple parameters |
 | C | `.c`, `.h` | Brace functions; static functions are not indexed as reusable, and bodies with preprocessor directives are skipped |
 | Rust | `.rs` | Public `fn` declarations with simple typed parameters, generics, and lifetimes |
-| Go | `.go` | Exported functions and methods with simple parameters |
+| Go | `.go` | Exported functions and methods with simple parameters; opt-in package-local helpers |
 | Python | `.py`, `.pyw` | Top-level `def` and `async def` functions; class methods are not indexed |
 
 The adapters intentionally skip ambiguous or malformed constructs. Destructured parameters, re-export chains, macro-dependent C/Rust cases, multi-line Python decorators, generated files, and language-specific syntax outside the documented subset produce no guessed finding. Public methods on exported TypeScript/JavaScript classes are supported; framework-specific semantic behavior still requires review.
@@ -120,9 +120,12 @@ Generated and vendored paths are skipped by default: `node_modules/`, `vendor/`,
 ```json
 {
   "excludedPaths": ["generated/", "vendor/"],
-  "maxFileBytes": 524288
+  "maxFileBytes": 524288,
+  "includePrivateGoHelpers": true
 }
 ```
+
+`includePrivateGoHelpers` defaults to `false`. When enabled, scans can suggest unexported Go helpers only in the same directory and declared package, and never suggest a test-only helper for production code. The `find` command labels package-local and test-only results so callers can check accessibility. Go build constraints, platform-specific files, imports and semantic equivalence are not resolved; all results remain advisory. Special non-reusable names (`init`, `main`, and `_`) are excluded from the opt-in index.
 
 A pattern ending in `/` matches a directory name or path at any depth, and any other pattern matches as text. The file is parsed as data from the selected snapshot or staged index; it is never executed.
 

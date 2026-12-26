@@ -14,7 +14,7 @@ interface Report {
   status: string;
   diagnostics: Array<{ code: string; message: string }>;
   findings: Array<{ changed: { name: string; path: string }; existing: { name: string } }>;
-  results: Array<{ name: string; score: number }>;
+  results: Array<{ name: string; score: number; reason: string }>;
 }
 
 class Repo {
@@ -190,4 +190,49 @@ test("control characters in paths are not printed", { skip: process.platform ===
   const output = repo.run("scan", "--base", "HEAD~1").stdout;
   assert.match(output, /possible reuse suggestion/);
   assert.doesNotMatch(output, /^::error::/m);
+}));
+
+test("package-local Go helpers are opt-in and scoped to the same package", () => withRepo((repo) => {
+  repo.write("pkg/base.go", "package sample\nfunc normalizePrivate(v int) int { return (v + 3) * 7 }\n");
+  repo.write("pkg/base_test.go", "package sample\nfunc testOnly(v int) int { return (v + 9) * 11 }\n");
+  repo.commit();
+  repo.write("pkg/new.go", "package sample\nfunc duplicate(v int) int { return (v + 3) * 7 }\nfunc cannotUseTest(v int) int { return (v + 9) * 11 }\nfunc different(v int) int { return (v + 4) * 7 }\n");
+  repo.write("other/new.go", "package sample\nfunc otherPackage(v int) int { return (v + 3) * 7 }\n");
+  repo.write("pkg/external_test.go", "package sample_test\nfunc externalTest(v int) int { return (v + 3) * 7 }\n");
+  repo.write("pkg/new_test.go", "package sample\nfunc samePackageTest(v int) int { return (v + 9) * 11 }\n");
+  repo.git("add", ".");
+  assert.equal(repo.json("scan", "--staged").findings.length, 0);
+  assert.equal(repo.json("find", "normalize private", "--staged").results.length, 0);
+
+  repo.write(".redundo.json", '{"includePrivateGoHelpers":true}');
+  repo.git("add", ".");
+  const expected = [["duplicate", "normalizePrivate"], ["samePackageTest", "testOnly"]];
+  const findings = () => repo.json("scan", "--staged").findings.map((f) => [f.changed.name, f.existing.name]);
+  assert.deepEqual(findings(), expected);
+  const results = repo.json("find", "normalize private", "--staged").results;
+  assert.equal(results[0].name, "normalizePrivate");
+  assert.match(results[0].reason, /package-local/);
+  repo.commit();
+  assert.deepEqual(repo.json("scan", "--base", "HEAD~1").findings.map((f) => [f.changed.name, f.existing.name]), expected);
+}));
+
+test("invalid private Go helper configuration preserves the default", () => withRepo((repo) => {
+  repo.write("base.go", "package sample\nfunc internal(v int) int { return (v + 3) * 7 }\n");
+  repo.commit();
+  repo.write("new.go", "package sample\nfunc duplicate(v int) int { return (v + 3) * 7 }\n");
+  repo.write(".redundo.json", '{"includePrivateGoHelpers":"true"}');
+  repo.git("add", ".");
+  const result = repo.json("scan", "--staged");
+  assert.equal(result.findings.length, 0);
+  assert.ok(result.diagnostics.some((d) => d.code === "INVALID_CONFIG"));
+}));
+
+test("private Go methods preserve receiver identity and exclude special names", () => withRepo((repo) => {
+  repo.write(".redundo.json", '{"includePrivateGoHelpers":true}');
+  repo.write("base.go", "package sample\ntype Service struct { n int }\nfunc (s *Service) calculate(v int) int { return s.n + v * 3 }\nfunc init() { a := 7; _ = a }\nfunc main() { a := 8; _ = a }\n");
+  repo.commit();
+  repo.write("new.go", "package sample\ntype Other struct { n int }\nfunc (s *Service) compute(v int) int { return s.n + v * 3 }\nfunc (s *Other) compute(v int) int { return s.n + v * 3 }\n");
+  repo.commit();
+  assert.deepEqual(repo.json("scan", "--base", "HEAD~1").findings.map((f) => [f.changed.name, f.existing.name]), [["compute", "calculate"]]);
+  assert.ok(!repo.json("find", "init main").results.some((r) => ["init", "main", "_"].includes(r.name)));
 }));

@@ -81,6 +81,7 @@ export function extractTextFunctions(path: string, text: string, language: Brace
   const functions: FunctionCandidate[] = [];
   const diagnostics: Diagnostic[] = [];
   const tokens = lex(text, language);
+  const goPackage = language === "go" && tokens[0]?.text === "package" && tokens[1]?.kind === "identifier" ? tokens[1].text : undefined;
   const masked = maskSource(text, tokens);
   const lineOf = lineCounter(text);
   const pairs = bracketPairs(masked);
@@ -145,6 +146,7 @@ export function extractTextFunctions(path: string, text: string, language: Brace
       start,
       end,
       exported: visible && !name.startsWith("_"),
+      ...(goPackage ? { goPackage } : {}),
       language,
       parameterCount: parameters.length,
       signature,
