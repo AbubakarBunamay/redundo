@@ -1,25 +1,42 @@
 import type { Diagnostic, FunctionCandidate } from "../types";
 import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, splitParameters, tokensWithin, type Token } from "./lexer";
 
-function bodyEnd(masked: string, bodyStart: number): number | undefined {
+/** Marks literal starts for indentation, without exposing their contents to structural parsing. */
+function bodyLayout(masked: string, tokens: Token[]): { text: string; literalContinuations: Set<number> } {
+  const characters = masked.split("");
+  const literalContinuations = new Set<number>();
+  for (const token of tokens) {
+    if (token.kind !== "string") continue;
+    characters[token.start] = "x";
+    for (let offset = token.text.indexOf("\n"); offset !== -1; offset = token.text.indexOf("\n", offset + 1)) {
+      if (token.start + offset + 1 < token.end) literalContinuations.add(token.start + offset + 1);
+    }
+  }
+  return { text: characters.join(""), literalContinuations };
+}
+
+/** Finds a suite's exclusive boundary, not the last non-blank character of the masked text. */
+function bodyEnd(layout: ReturnType<typeof bodyLayout>, bodyStart: number, inline: boolean): number {
+  const { text, literalContinuations } = layout;
   let cursor = bodyStart;
-  let last: number | undefined;
   let depth = 0;
-  while (cursor < masked.length) {
-    const lineEnd = masked.indexOf("\n", cursor);
-    const end = lineEnd === -1 ? masked.length : lineEnd;
-    const line = masked.slice(cursor, end);
+  let continued = false;
+  while (cursor < text.length) {
+    const lineEnd = text.indexOf("\n", cursor);
+    const end = lineEnd === -1 ? text.length : lineEnd;
+    const line = text.slice(cursor, end);
     if (line.trim()) {
-      if (depth === 0 && !/^[ \t]/.test(line)) break;
-      last = cursor + line.trimEnd().length;
+      if (!(inline && cursor === bodyStart) && depth === 0 && !continued && !literalContinuations.has(cursor) && !/^[ \t]/.test(line)) return cursor;
       for (const character of line) {
         if ("([{".includes(character)) depth += 1;
         if (")]}".includes(character)) depth = Math.max(0, depth - 1);
       }
+      continued = line.trimEnd().endsWith("\\");
     }
+    if (inline && depth === 0 && !continued && !literalContinuations.has(end + 1)) return end;
     cursor = end + 1;
   }
-  return last;
+  return text.length;
 }
 
 /** Adds tokens for line breaks and block depth, because both carry meaning in Python. */
@@ -68,6 +85,7 @@ export function extractPythonFunctions(path: string, text: string): { functions:
   const diagnostics: Diagnostic[] = [];
   const tokens = lex(text, "python");
   const masked = maskSource(text, tokens);
+  const layout = bodyLayout(masked, tokens);
   const lineOf = lineCounter(text);
   const pairs = bracketPairs(masked);
   for (const match of masked.matchAll(/^(async[ \t]+)?def[ \t]+([\p{L}_][\p{L}\p{N}_]*)[ \t]*(\[[^\]]*\])?[ \t]*\(/gmu)) {
@@ -83,8 +101,12 @@ export function extractPythonFunctions(path: string, text: string): { functions:
     }
     const headerEnd = close + 1 + tail[0].length;
     const lineEnd = masked.indexOf("\n", headerEnd);
-    const sameLine = masked.slice(headerEnd, lineEnd === -1 ? undefined : lineEnd);
-    const end = sameLine.trim() ? headerEnd + sameLine.trimEnd().length : bodyEnd(masked, lineEnd === -1 ? masked.length : lineEnd + 1);
+    const sameLine = layout.text.slice(headerEnd, lineEnd === -1 ? undefined : lineEnd);
+    const inline = Boolean(sameLine.trim());
+    const bodyStart = inline ? headerEnd : lineEnd === -1 ? masked.length : lineEnd + 1;
+    const boundary = bodyEnd(layout, bodyStart, inline);
+    const body = tokensWithin(tokens, headerEnd, boundary);
+    const end = body.at(-1)?.end;
     if (end === undefined) {
       diagnostics.push({ code: "UNBALANCED_FUNCTION", severity: "warning", path, message: `Skipped ${name}; could not find an indented function body.` });
       continue;
@@ -96,7 +118,6 @@ export function extractPythonFunctions(path: string, text: string): { functions:
       parameterNames.push(parameter[nameIndex].text);
       return joinTokens(parameter.map((token, index) => index === nameIndex ? { ...token, text: "_" } : token));
     });
-    const body = tokensWithin(tokens, headerEnd, end);
     const laidOut = withoutDocstring(renameParameters(withLayout(text, body), parameterNames, "python"));
     const returnType = joinTokens(lex(tail[1] ? text.slice(close + 1, headerEnd - 1) : "", "python"));
     const signature = [parameterNames.length, shapes.join(","), returnType, match[1] ? "async" : "sync", decoratorsBefore(text, start), "python"].join(":");

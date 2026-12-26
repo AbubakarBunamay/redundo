@@ -65,6 +65,28 @@ test("CLI ignores a similar helper with different behavior", () => {
   }
 });
 
+test("CLI preserves Python trailing literals in exact match fingerprints", () => {
+  const root = mkdtempSync(join(tmpdir(), "redundo-python-literals-"));
+  try {
+    git(root, ["init", "-q"]);
+    git(root, ["config", "user.email", "test@example.com"]);
+    git(root, ["config", "user.name", "Redundo Test"]);
+    writeFileSync(join(root, "base.py"), "def normalized(s):\n    s = s.strip()\n    return s.lower() + '!'\n");
+    git(root, ["add", "."]);
+    git(root, ["commit", "-qm", "base"]);
+    writeFileSync(join(root, "feature.py"), "def normalized_again(x):\n    x = x.strip()\n    return x.lower() + '!'\n\ndef normalized_different(x):\n    x = x.strip()\n    return x.lower() + '?'\n");
+    git(root, ["add", "."]);
+    git(root, ["commit", "-qm", "feature"]);
+    const output = execFileSync(process.execPath, [cli, "scan", "--base", "HEAD~1", "--format", "json"], { cwd: root, encoding: "utf8" });
+    const report = JSON.parse(output) as { status: string; findings: Array<{ matchKind: string; changed: { name: string }; existing: { name: string } }> };
+    assert.equal(report.status, "complete");
+    assert.deepEqual(report.findings.map((finding) => [finding.matchKind, finding.changed.name, finding.existing.name]), [["exact", "normalized_again", "normalized"]]);
+    assert.equal(git(root, ["status", "--porcelain"]), "");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("CLI reports a useful error outside Git", () => {
   const root = mkdtempSync(join(tmpdir(), "redundo-no-git-"));
   try {

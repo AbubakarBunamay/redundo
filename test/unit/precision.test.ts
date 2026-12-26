@@ -11,6 +11,10 @@ function matchKind(extension: string, target: string, existing: string): string 
 }
 
 const DIFFERENT: Array<[string, string, string, string]> = [
+  ["Python trailing string literal in an indented body", "py", "def a(v):\n    v = v.strip()\n    return v.lower() + '!'\n", "def b(w):\n    w = w.strip()\n    return w.lower() + '?'\n"],
+  ["Python trailing string literal in an inline body", "py", "def a(v): return v.strip() + '!'", "def b(w): return w.strip() + '?'"],
+  ["Python trailing string literal before a comment", "py", "def a(v):\n    return v.strip() + '!' # note\n", "def b(w):\n    return w.strip() + '?' # note\n"],
+  ["Python trailing triple-quoted string", "py", "def a(v):\n    return v.strip() + \"\"\"!\nhello\"\"\"\n", "def b(w):\n    return w.strip() + \"\"\"?\nhello\"\"\"\n"],
   ["Python text after # in a literal", "py", "def a(v):\n    return v.replace('#a', 'x')\n", "def b(v):\n    return v.replace('#b', 'y')\n"],
   ["Python block depth", "py", "def a(v):\n    for i in v:\n        go(i)\n        end(i)\n", "def b(v):\n    for i in v:\n        go(i)\n    end(i)\n"],
   ["Python whitespace in a literal", "py", "def a(v):\n    return v.split('  ')\n", "def b(v):\n    return v.split(' ')\n"],
@@ -46,6 +50,9 @@ for (const [label, extension, target, existing] of DIFFERENT) {
 }
 
 const SAME: Array<[string, string, string, string]> = [
+  ["Python trailing literal with renamed parameters", "py", "def a(v):\n    v = v.strip()\n    return v.lower() + '!'\n", "def b(w):\n    w = w.strip()\n    return w.lower() + '!' # comment\n"],
+  ["Python same inline trailing literal", "py", "def a(v): return v.strip() + '!'", "def b(w): return w.strip() + '!' # comment"],
+  ["Python same trailing multiline literal", "py", "def a(v):\n    return v.strip() + \"\"\"!\nhello\"\"\"\n", "def b(w):\n    return w.strip() + \"\"\"!\nhello\"\"\"\n"],
   ["arrow expression and declaration", "ts", "export const a = (v: string) => v.trim().toLowerCase();", "export function b(w: string) { return w.trim().toLowerCase(); }"],
   ["quote style and semicolons", "ts", "export function a(v: string) { return v.split('x').pop() }", "export function b(v: string) { return v.split(\"x\").pop(); }"],
   ["separate export list", "ts", "export function a(v: string) { return v.trim().big(); }", "function b(v: string) { return v.trim().big(); }\nexport { b };"],
@@ -68,6 +75,15 @@ const SAME: Array<[string, string, string, string]> = [
 for (const [label, extension, target, existing] of SAME) {
   test(`exact match: ${label}`, () => assert.equal(matchKind(extension, target, existing), "exact"));
 }
+
+test("Python suite ends before a following module literal and function", () => {
+  const source = "def a(v):\n    return v.strip() + '!'\n\n# module comment\n'not part of a'\ndef b(w): return w.strip() + '?'\n";
+  const result = extractSource("a.py", source).functions;
+  assert.deepEqual(result.map((fn) => [fn.name, fn.startLine, fn.endLine]), [["a", 1, 2], ["b", 6, 6]]);
+  assert.doesNotMatch(result[0].normalizedBody, /not part of a/);
+  assert.match(result[0].normalizedBody, /'!'/);
+  assert.match(result[1].normalizedBody, /'\?'/);
+});
 
 test("reports the line a helper starts on, not the line before it", () => {
   for (const [path, source] of [
