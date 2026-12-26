@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Language } from "../types";
+import type { Language, Signature } from "../types";
 
 export type TextLanguage = Exclude<Language, "typescript" | "javascript">;
 
@@ -214,7 +214,7 @@ export function tokensWithin(tokens: Token[], from: number, to: number): Token[]
 
 /** Blanks comments and literals while keeping every offset and line break, so headers can be matched safely. */
 export function maskSource(text: string, tokens: Token[]): string {
-  const blank = (value: string): string => value.replace(/[^\n]/g, " ");
+  const blank = (value: string): string => value.includes("\n") ? value.replace(/[^\n]/g, " ") : " ".repeat(value.length);
   let result = "";
   let cursor = 0;
   for (const token of tokens) {
@@ -230,14 +230,11 @@ export function bracketPairs(masked: string): Map<number, number> {
   const closers: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
   const pairs = new Map<number, number>();
   let stack: number[] = [];
-  for (let index = 0; index < masked.length; index += 1) {
-    const current = masked[index];
-    if (closers[current]) stack.push(index);
-    else if (current === ")" || current === "]" || current === "}") {
-      const open = stack.pop();
-      if (open === undefined) continue;
-      if (closers[masked[open]] === current) pairs.set(open, index); else stack = [];
-    }
+  for (const { 0: current, index } of masked.matchAll(/[()[\]{}]/g)) {
+    if (closers[current]) { stack.push(index); continue; }
+    const open = stack.pop();
+    if (open === undefined) continue;
+    if (closers[masked[open]] === current) pairs.set(open, index); else stack = [];
   }
   return pairs;
 }
@@ -257,21 +254,47 @@ export function splitParameters(tokens: Token[]): Token[][] {
   return result;
 }
 
-function escapeRegExp(value: string): string { return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+/** Rewrites names in an expression, leaving nested quoted text alone. */
+function renameExpression(expression: string, names: Map<string, string>): string {
+  return expression.split(/("[^"]*"|'[^']*')/).map((part, index) => index % 2 === 1 ? part
+    : part.replace(/(?<![\p{L}\p{N}_$.])[\p{L}_$][\p{L}\p{N}_$]*/gu, (name) => names.get(name) ?? name)).join("");
+}
 
-/** Rewrites parameters used inside interpolated literals, which are references rather than text. */
-function renameInLiteral(literal: string, names: Map<string, string>, language: TextLanguage): string {
-  const inExpression = (expression: string): string => {
-    let result = expression;
-    for (const [name, replacement] of names) result = result.replace(new RegExp(`(?<![\\w$.])${escapeRegExp(name)}(?![\\w$])`, "g"), replacement);
-    return result;
-  };
-  if (language === "python") return /^[rRbB]?[fF]/.test(literal) ? literal.replace(/\{[^{}]*\}/g, inExpression) : literal;
-  if (language === "rust") return literal.replace(/(?<!\{)\{[A-Za-z_]\w*/g, inExpression);
-  if (language === "dart" && !literal.startsWith("r")) {
-    return literal.replace(/\$\{[^{}]*\}/g, inExpression).replace(/\$([A-Za-z_]\w*)/g, (whole, name: string) => names.has(name) ? `$${names.get(name)}` : whole);
+/** Finds where the expression in an f-string field ends and its conversion or format text begins. */
+function fieldExpressionEnd(field: string): number {
+  let depth = 0;
+  let quote = "";
+  for (let index = 0; index < field.length; index += 1) {
+    const current = field[index];
+    if (quote) { if (current === quote) quote = ""; continue; }
+    if (current === "\"" || current === "'") quote = current;
+    else if ("([".includes(current)) depth += 1;
+    else if (")]".includes(current)) depth -= 1;
+    else if (depth === 0 && (current === ":" || (current === "!" && field[index + 1] !== "="))) return index;
   }
-  if (language === "php" && (literal.startsWith("\"") || literal.startsWith("<<<")) && !/^<<<[ \t]*'/.test(literal)) return inExpression(literal);
+  return field.length;
+}
+
+function renamePythonField(whole: string, names: Map<string, string>): string {
+  if (whole === "{{" || whole === "}}") return whole;
+  const field = whole.slice(1, -1);
+  const end = fieldExpressionEnd(field);
+  const expression = field.slice(0, end);
+  // `{name=}` prints the name itself, so the original text matters.
+  const printed = /(?<![=!<>])=\s*$/.test(expression) ? `|${expression}` : "";
+  return `{${renameExpression(expression, names)}${printed}${field.slice(end)}}`;
+}
+
+/** Rewrites names used inside interpolated literals, which are references rather than text. */
+function renameInLiteral(literal: string, names: Map<string, string>, language: TextLanguage, inMacro: boolean): string {
+  if (language === "python") return /^[rRbB]?[fF]/.test(literal) ? literal.replace(/\{\{|\}\}|\{[^{}]*\}/g, (whole) => renamePythonField(whole, names)) : literal;
+  // Only macros such as format! read names from a literal.
+  if (language === "rust") return inMacro ? literal.replace(/(?<!\{)\{[A-Za-z_]\w*/g, (whole) => `{${names.get(whole.slice(1)) ?? whole.slice(1)}`) : literal;
+  if (language === "dart" && !literal.startsWith("r")) {
+    return literal.replace(/(?<!\\)\$\{[^{}]*\}/g, (whole) => `\${${renameExpression(whole.slice(2, -1), names)}}`)
+      .replace(/(?<!\\)\$([A-Za-z_]\w*)/g, (whole, name: string) => names.has(name) ? `$${names.get(name)}` : whole);
+  }
+  if (language === "php" && (literal.startsWith("\"") || literal.startsWith("<<<")) && !/^<<<[ \t]*'/.test(literal)) return literal.replace(/(?<!\\)\$[A-Za-z_]\w*/g, (name) => names.get(name) ?? name);
   return literal;
 }
 
@@ -284,14 +307,18 @@ function isNameOnly(tokens: Token[], index: number, brackets: string[], language
   return language !== "php" && next === ":" && (previous === "(" || previous === "," || previous === "{");
 }
 
-export function renameParameters(tokens: Token[], parameters: string[], language: TextLanguage): Token[] {
-  const names = new Map(parameters.map((name, index) => [name, `__param_${index}`]));
+export function renameParameters(tokens: Token[], parameters: string[], language: TextLanguage, locals: string[] = []): Token[] {
+  const names = new Map([...locals.map((name, index) => [name, `__local_${index}`] as const), ...parameters.map((name, index) => [name, `__param_${index}`] as const)]);
   const brackets: string[] = [];
   return tokens.map((token, index) => {
     const previous = tokens[index - 1];
-    if (["(", "[", "{"].includes(token.text)) brackets.push(token.text === "{" && previous?.kind === "identifier" && /^[A-Z]/.test(previous.text) ? "struct" : token.text);
+    if (["(", "[", "{"].includes(token.text)) {
+      const struct = token.text === "{" && previous?.kind === "identifier" && /^[A-Z]/.test(previous.text);
+      const macro = language === "rust" && previous?.text === "!" && tokens[index - 2]?.kind === "identifier";
+      brackets.push(struct ? "struct" : macro ? "macro" : token.text);
+    }
     else if ([")", "]", "}"].includes(token.text)) brackets.pop();
-    if (token.kind === "string") return { ...token, text: renameInLiteral(token.text, names, language) };
+    if (token.kind === "string") return { ...token, text: renameInLiteral(token.text, names, language, brackets.at(-1) === "macro") };
     const replacement = token.kind === "identifier" ? names.get(token.text) : undefined;
     if (!replacement) return token;
     if (isNameOnly(tokens, index, brackets, language)) {
@@ -305,18 +332,32 @@ export function renameParameters(tokens: Token[], parameters: string[], language
   });
 }
 
-/** Constant returns, identities, and direct one-call wrappers are too small to be useful suggestions. */
+const MEMBER = "v(?:(?:\\.|->|::|\\?\\.|\\?->)v)*";
+const list = (item: string): string => `(?:${item}(?:,${item})*)?,?`;
+// A plain call may add constants. A call on an object must only pass names on, since `v.replace(/x/, "y")` is a real helper.
+const TRIVIAL = new RegExp(`^(?:[-&*!]?(?:l|${MEMBER})(?:,(?:l|${MEMBER}))*|v\\((?:[*&]{0,2}(?:l|s|${MEMBER})(?:,[*&]{0,2}(?:l|s|${MEMBER}))?)?,?\\)|${MEMBER}\\(${list(`[*&]{0,2}${MEMBER}`)}\\))?$`);
+
+/** Constants, plain member reads, and functions that only pass their arguments on are too small to be useful suggestions. */
 export function isTrivialBody(tokens: Token[]): boolean {
-  const body = tokens.filter((token) => token.kind !== "layout" && token.text !== ";" && token.text !== "return");
-  // A single literal is a constant, unless parameters are interpolated into it.
-  if (body.length <= 1) return !(body[0]?.kind === "string" && body[0].text.includes("__param_"));
-  if (body.length === 2 && ["-", "&", "*", "!"].includes(body[0].text)) return true;
-  if (body[0].kind !== "identifier" || body[1].text !== "(" || body.at(-1)?.text !== ")") return false;
-  const inner = body.slice(2, -1);
-  return inner.every((token) => token.kind !== "operator" || token.text === ",") && inner.filter((token) => token.text === ",").length <= 1;
+  if (tokens.length > 60) return false;
+  const body = tokens.filter((token) => token.kind !== "layout" && ![";", "return", "await"].includes(token.text));
+  // Short text made of literals only, such as an empty list, is a constant.
+  if (body.length <= 8 && body.every((token) => token.kind !== "identifier" && !token.text.includes("__param_"))) return true;
+  // A literal that contains parameters builds a value, so on its own it is not a constant.
+  return TRIVIAL.test(body.map((token) => token.kind === "operator" ? token.text : token.kind === "identifier" ? "v" : token.text.includes("__param_") ? "s" : "l").join(""));
 }
 
 export function joinTokens(tokens: Token[]): string { return tokens.map((token) => token.text).join(" "); }
+
+/** Joins the parts of a signature into the text that exact matches compare. */
+export function signatureText(shape: Signature): string {
+  return [shape.parameters.length, shape.parameters.join(","), shape.returns, shape.fixed, shape.generics, shape.owner].join(":");
+}
+
+/** Prints a type read as tokens the way people write it, such as `Vec<u8>` instead of `Vec < u8 >`. */
+export function readableType(type: string): string {
+  return type.replace(/^(?:->|:) /, "").replace(/ ?(\.\.\.|::|\.|[<[(]) ?/g, "$1").replace(/ ([>\])]+|,)/g, "$1").replace(/([&?]) /g, "$1");
+}
 
 export function fingerprintOf(signature: string, canonical: string): string {
   return createHash("sha256").update(`${signature}\n${canonical}`).digest("hex");

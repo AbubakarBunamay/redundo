@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { extractTypeScript } from "../../src/languages/typescript";
-import { findExactMatches } from "../../src/matcher";
+import { findMatches } from "../../src/matcher";
 
 test("normalizes comments and parameter names for declarations and arrows", () => {
   const left = extractTypeScript("left.ts", `export function normalizeEmail(value: string) { return value.trim().toLowerCase(); }`);
@@ -17,21 +17,19 @@ test("does not rewrite property names that resemble parameters", () => {
   assert.match(result.functions[0].fingerprint, /^[a-f0-9]{64}$/);
 });
 
-test("skips shadowed parameters and trivial functions", () => {
+test("reads shadowed parameters and marks trivial functions", () => {
   const result = extractTypeScript("skip.ts", `
     export function identity(value: string) { return value; }
     export function shadow(value: string) { return (() => { const value = "x"; return value; })(); }
   `);
-  assert.equal(result.functions.length, 1);
-  assert.equal(result.functions[0].name, "identity");
-  assert.equal(result.functions[0].trivial, true);
+  assert.deepEqual(result.functions.map((fn) => [fn.name, fn.trivial]), [["identity", true], ["shadow", false]]);
 });
 
 test("does not match different literals or signatures", () => {
   const left = extractTypeScript("left.ts", `export function one(value: string) { return value.trim().toLowerCase(); }`);
   const right = extractTypeScript("right.ts", `export function two(value: number) { return value.trim().toLowerCase(); }`);
   assert.notEqual(left.functions[0].fingerprint, right.functions[0].fingerprint);
-  assert.equal(findExactMatches(left.functions[0], right.functions), undefined);
+  assert.equal(findMatches(left.functions[0], right.functions), undefined);
 });
 
 test("extracts public class methods and normalizes local variable names", () => {

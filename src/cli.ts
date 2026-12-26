@@ -14,6 +14,7 @@ interface Arguments {
   cwd?: string;
   staged: boolean;
   near: boolean;
+  exact: boolean;
   query?: string;
 }
 
@@ -22,15 +23,16 @@ function usage(): string {
     "Find the code you already wrote.",
     "",
     "Usage:",
-    "  redundo scan --base <ref> [--head <ref>] [--near] [--format text|json] [--cwd <path>]",
-    "  redundo scan --staged [--near] [--format text|json] [--cwd <path>]",
+    "  redundo scan --base <ref> [--head <ref>] [--exact | --near] [--format text|json] [--cwd <path>]",
+    "  redundo scan --staged [--exact | --near] [--format text|json] [--cwd <path>]",
     "  redundo find \"format fuel cost\" [--ref <ref>] [--staged] [--format text|json] [--cwd <path>]",
     "",
     "Options:",
     "  --base <ref>      Compare against the merge base with this revision",
     "  --head <ref>      Revision to scan (default: HEAD)",
     "  --staged          Read the staged index instead of a commit",
-    "  --near            Also report similar helpers, not only exact matches",
+    "  --exact           Report exact matches only, without likely ones",
+    "  --near            Also report similar code, which needs more review",
     "  --ref <ref>       Revision to search with find (default: HEAD)",
     "  --format <type>   text or json (default: text)",
     "  --cwd <path>      Run in another directory",
@@ -43,7 +45,7 @@ function usage(): string {
 
 const VALUE_FLAGS = new Set(["--base", "--head", "--ref", "--format", "--cwd"]);
 const SHARED_FLAGS = ["--staged", "--format", "--cwd"];
-const COMMAND_FLAGS = { scan: new Set([...SHARED_FLAGS, "--base", "--head", "--near"]), find: new Set([...SHARED_FLAGS, "--ref"]) };
+const COMMAND_FLAGS = { scan: new Set([...SHARED_FLAGS, "--base", "--head", "--exact", "--near"]), find: new Set([...SHARED_FLAGS, "--ref"]) };
 
 function parseArguments(argv: string[]): Arguments {
   const [command, ...rest] = argv;
@@ -72,11 +74,12 @@ function parseArguments(argv: string[]): Arguments {
   if (command === "scan") {
     if (!staged && !flags.has("--base")) throw new Error("scan requires --base, unless --staged is used.");
     if (staged && (flags.has("--base") || flags.has("--head"))) throw new Error("--staged cannot be combined with --base or --head.");
+    if (flags.has("--exact") && flags.has("--near")) throw new Error("--exact cannot be combined with --near.");
     if (positional.length > 0) throw new Error(`Unexpected argument: ${positional[0]}`);
   } else if (staged && flags.has("--ref")) throw new Error("--staged cannot be combined with --ref.");
   const query = positional.join(" ").trim();
   if (command === "find" && !query) throw new Error("find requires a search query.");
-  return { command, base: flags.get("--base"), head: flags.get("--head") ?? "HEAD", ref: flags.get("--ref") ?? "HEAD", format, cwd: flags.get("--cwd"), staged, near: flags.has("--near"), query };
+  return { command, base: flags.get("--base"), head: flags.get("--head") ?? "HEAD", ref: flags.get("--ref") ?? "HEAD", format, cwd: flags.get("--cwd"), staged, near: flags.has("--near"), exact: flags.has("--exact"), query };
 }
 
 function version(): string {
@@ -96,7 +99,8 @@ export function main(argv = process.argv.slice(2)): number {
   }
   const cwd = parsed.cwd ? resolve(parsed.cwd) : process.cwd();
   if (parsed.command === "scan") {
-    const report = parsed.staged ? scanStagedRepository(cwd, { near: parsed.near }) : scanRepository(cwd, parsed.base!, parsed.head, { near: parsed.near });
+    const options = { near: parsed.near, exact: parsed.exact };
+    const report = parsed.staged ? scanStagedRepository(cwd, options) : scanRepository(cwd, parsed.base!, parsed.head, options);
     process.stdout.write(parsed.format === "json" ? renderJson(report) : `${renderText(report)}\n`);
     if (report.diagnostics.length > 0) process.stderr.write(`${diagnosticLines(report.diagnostics)}\n`);
     return report.status === "complete" ? 0 : 2;

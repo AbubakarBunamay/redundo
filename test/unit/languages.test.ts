@@ -40,9 +40,9 @@ test("keeps zero-parameter public functions eligible for exact matching", () => 
 test("near matches are opt-in and never cross language boundaries", () => {
   const target = extractSource("new.dart", "String cleanEmail(String input) { return input.trim().toLowerCase().replace(\" \", \"\"); }").functions[0];
   const existing = extractSource("old.dart", "String normalizeEmail(String value) { return value.trim().toLowerCase(); }").functions[0];
-  assert.equal(findMatches(target, [existing], false), undefined);
-  const near = findMatches(target, [existing], true);
+  assert.equal(findMatches(target, [existing]), undefined);
+  const near = findMatches(target, [existing], { near: true });
   assert.equal(near?.matchKind, "near");
   const php = extractSource("old.php", "function normalizeEmail($value) { return trim(strtolower($value)); }").functions[0];
-  assert.equal(findMatches(target, [php], true), undefined);
+  assert.equal(findMatches(target, [php], { near: true }), undefined);
 });

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0
+
+Catches more duplicates, and says what it did not check.
+
+### Added
+
+- Every scan says how many changed functions it checked, and lists the ones it skipped with a reason.
+- Likely matches: the same code with one stated difference, such as `returns string | null instead of string`. They are shown by default, and `--exact` hides them.
+- Copies added in the same change are reported as "both new in this change".
+- Private helpers are found by `scan` and `find`, with a note about what reuse would take.
+- Python class methods, functions in TypeScript and JavaScript class fields, and destructured parameters.
+- Exact matches in TypeScript and JavaScript no longer depend on the names used inside callbacks. In Python, they no longer depend on local variable names.
+
+### Changed
+
+- JSON output is now `schemaVersion` 2. It adds `coverage`, `bothNew`, `note`, `access`, and the `likely` match kind.
+- Each pair of functions is listed once.
+- Files marked as generated, plain member reads, empty constants, and functions that only pass their arguments on are no longer compared.
+- Messages about functions the readers could not handle moved from diagnostics to `coverage`.
+- Scans of large Python projects take longer, because class methods are now read too.
+- The npm homepage points to https://redundo.abubunamay.com.
+
+### Fixed
+
+- Python functions are no longer called exact matches when they differ only in a multi-line decorator, or in f-string text such as `{value=}`, `{{value}}`, format codes, or dictionary keys.
+- Methods that depend on classes with the same name in different files are no longer called exact matches.
+
 ## 0.2.1
 
 ### Fixed

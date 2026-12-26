@@ -39,7 +39,7 @@ function rank(candidate: FunctionCandidate, query: string[]): { score: number; r
 }
 
 export function findHelpers(cwd: string, query: string, requestedRef = "HEAD", staged = false): FindReport {
-  const report: FindReport = { schemaVersion: 1, status: "complete", ref: { requested: staged ? "INDEX" : requestedRef }, query, diagnostics: [], results: [] };
+  const report: FindReport = { schemaVersion: 2, status: "complete", ref: { requested: staged ? "INDEX" : requestedRef }, query, diagnostics: [], results: [] };
   try {
     assertGitRepository(cwd);
     const queryWords = [...new Set(words(query))];
@@ -50,13 +50,13 @@ export function findHelpers(cwd: string, query: string, requestedRef = "HEAD", s
     const functions = extractSnapshot(cwd, snapshot, paths, config.maxFileBytes, report.diagnostics);
     if (report.diagnostics.some((diagnostic) => diagnostic.code === "SNAPSHOT_READ_ERROR")) report.status = "incomplete";
     const results: SearchResult[] = [];
-    for (const candidate of [...functions.values()].flat()) {
-      if (!candidate.exported || queryWords.length === 0) continue;
+    for (const candidate of [...functions.values()].flatMap((source) => source.functions)) {
+      if (candidate.nested || queryWords.length === 0) continue;
       const { score, reason } = rank(candidate, queryWords);
-      if (score > 0) results.push({ language: candidate.language, path: candidate.path, name: candidate.name, startLine: candidate.startLine, endLine: candidate.endLine, score, reason });
+      if (score > 0) results.push({ language: candidate.language, path: candidate.path, name: candidate.name, startLine: candidate.startLine, endLine: candidate.endLine, score, reason, access: candidate.access });
     }
     report.results = results
-      .sort((left, right) => right.score - left.score || compareText(left.path, right.path) || left.startLine - right.startLine || compareText(left.name, right.name))
+      .sort((left, right) => right.score - left.score || Number(right.access === "public") - Number(left.access === "public") || compareText(left.path, right.path) || left.startLine - right.startLine || compareText(left.name, right.name))
       .slice(0, MAX_RESULTS);
   } catch (error) {
     report.status = "incomplete";

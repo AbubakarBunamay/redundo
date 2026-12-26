@@ -1,5 +1,5 @@
-import type { Diagnostic, FunctionCandidate } from "../types";
-import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, splitParameters, tokensWithin, type TextLanguage, type Token } from "./lexer";
+import type { Access, Diagnostic, FunctionCandidate, Signature, SkippedFunction } from "../types";
+import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, signatureText, splitParameters, tokensWithin, type TextLanguage, type Token } from "./lexer";
 
 type BraceLanguage = Exclude<TextLanguage, "python">;
 
@@ -37,6 +37,20 @@ function parameterNameIndex(tokens: Token[], language: BraceLanguage): number {
   const last = (equals === -1 ? tokens.length : equals) - 1;
   if (tokens[last]?.kind !== "identifier") return -1;
   return language === "php" && !tokens[last].text.startsWith("$") ? -1 : last;
+}
+
+/** Reads the type from a Go receiver such as `s *Store`. */
+function receiverType(receiver: string | undefined): string {
+  return receiver?.trim().replace(/^\w+\s+(?=[*\w])/, "") ?? "";
+}
+
+function accessOf(language: BraceLanguage, name: string, prefix: string): Access {
+  if (language === "c") return /\bstatic\b/.test(prefix) ? "file" : "public";
+  if (language === "go") return /^\p{Lu}/u.test(name) ? "public" : "package";
+  if (language === "rust") return /^pub\b/.test(prefix.trim()) ? "public" : "file";
+  if (/\b(?:private|protected)\b/.test(prefix)) return "class";
+  if (!name.startsWith("_")) return "public";
+  return language === "dart" ? "file" : "convention";
 }
 
 interface Owner { name: string; start: number; end: number; }
@@ -77,9 +91,9 @@ function arrowEnd(masked: string, start: number): number | undefined {
   return undefined;
 }
 
-export function extractTextFunctions(path: string, text: string, language: BraceLanguage): { functions: FunctionCandidate[]; diagnostics: Diagnostic[] } {
+export function extractTextFunctions(path: string, text: string, language: BraceLanguage): { functions: FunctionCandidate[]; skipped: SkippedFunction[]; diagnostics: Diagnostic[] } {
   const functions: FunctionCandidate[] = [];
-  const diagnostics: Diagnostic[] = [];
+  const skipped: SkippedFunction[] = [];
   const tokens = lex(text, language);
   const masked = maskSource(text, tokens);
   const lineOf = lineCounter(text);
@@ -103,20 +117,24 @@ export function extractTextFunctions(path: string, text: string, language: Brace
     const arrow = tail[0].endsWith("=>");
     const end = arrow ? arrowEnd(masked, bodyStart) : pairs.get(bodyStart - 1);
     if (end === undefined) {
-      diagnostics.push({ code: "UNBALANCED_FUNCTION", severity: "warning", path, message: `Skipped ${name}; could not find the end of its body.` });
+      skipped.push({ name, startLine: lineOf(start), endLine: lineOf(bodyStart - 1), reason: "end of the function not found" });
       continue;
     }
     previousEnd = end;
+    if (name === "main" || (language === "php" && name.startsWith("__"))) {
+      skipped.push({ name, startLine: lineOf(start), endLine: lineOf(end), reason: name === "main" ? "program entry point" : "special method" });
+      continue;
+    }
     const parameters = splitParameters(within(open + 1, close)).filter((parameter) => !(language === "c" && parameter.length === 1 && parameter[0].text === "void"));
     const receiver = language === "go" ? /\(([^)]*)\)/.exec(prefix)?.[1] : undefined;
     if (receiver) parameters.unshift(lex(receiver, "go"));
     const nameIndexes = parameters.map((parameter) => parameterNameIndex(parameter, language));
     if (nameIndexes.includes(-1)) {
-      diagnostics.push({ code: "UNSUPPORTED_PARAMETERS", severity: "info", path, message: `Skipped ${name}; only simple named parameters are supported by the ${language} adapter.` });
+      skipped.push({ name, startLine: lineOf(start), endLine: lineOf(end), reason: "unsupported parameters" });
       continue;
     }
     if (language === "c" && /^[ \t]*#/m.test(masked.slice(bodyStart, end))) {
-      diagnostics.push({ code: "UNSUPPORTED_PREPROCESSOR", severity: "info", path, message: `Skipped ${name}; its body depends on preprocessor directives.` });
+      skipped.push({ name, startLine: lineOf(start), endLine: lineOf(end), reason: "uses preprocessor directives" });
       continue;
     }
     const parameterNames = parameters.map((parameter, index) => parameter[nameIndexes[index]].text);
@@ -128,15 +146,24 @@ export function extractTextFunctions(path: string, text: string, language: Brace
       ? [{ kind: "identifier", text: "return", ...position }, ...renamed, { kind: "operator", text: ";", ...position }]
       : renamed;
     const normalizedBody = joinTokens(body);
-    const returnType = [language === "c" || language === "dart" ? prefix : "", tail[1] ?? ""].join(" ").replace(/\b(?:static|inline|extern|external)\b/g, "").replace(/\s+/g, " ").trim();
+    const returnType = joinTokens(lex([language === "c" || language === "dart" ? prefix : "", tail[1] ?? ""].join(" ").replace(/\b(?:static|inline|extern|external)\b/g, ""), language));
     const usesOwner = [...inner, ...lex(`${shapes.join(" ")} ${returnType}`, language)].some((token) => SELF_REFERENCES.has(token.text))
       || (language === "dart" && readsImplicitMember(inner, parameterNames));
     const modifiers = language === "rust" ? (prefix.match(/\b(?:async|unsafe|const)\b/g) ?? []).join(" ") : "";
-    const signature = [parameters.length, shapes.join(","), returnType, generics, modifiers, usesOwner ? ownerOf(start) : "", language].join(":");
-    const visible = language === "c" ? !/\bstatic\b/.test(prefix)
-      : language === "go" ? /^[A-Z]/.test(name)
-        : language === "rust" ? /^pub\b/.test(prefix.trim())
-          : !/\b(?:private|protected)\b/.test(prefix);
+    const container = language === "go" ? receiverType(receiver) : ownerOf(start);
+    // Everything from "=" on is a default value, which must be equal even for a likely match.
+    const [types, defaults] = [shapes.map((shape) => shape.split(" = ")[0]), shapes.map((shape) => shape.split(" = ").slice(1).join(" = "))];
+    const owner = language === "go" ? container : usesOwner ? container : "";
+    const shape: Signature = {
+      parameters: (receiver ? types.slice(1) : types).map((type) => type.replace(/\s*:?\s*\b_(?=\s|$)\s*:?\s*/, " ").trim()),
+      returns: returnType,
+      fixed: [defaults.join(","), modifiers, language].join(":"),
+      generics,
+      owner,
+      ownerScope: owner === "" || language === "rust" ? "" : language === "go" ? path.slice(0, path.lastIndexOf("/") + 1) : path,
+    };
+    const signature = signatureText(shape);
+    const access = accessOf(language, name, prefix);
     functions.push({
       name,
       path,
@@ -144,14 +171,19 @@ export function extractTextFunctions(path: string, text: string, language: Brace
       endLine: lineOf(end),
       start,
       end,
-      exported: visible && !name.startsWith("_"),
+      exported: access === "public",
+      access,
+      container,
+      nested: false,
       language,
       parameterCount: parameters.length,
       signature,
+      shape,
       fingerprint: fingerprintOf(signature, normalizedBody),
+      bodyFingerprint: fingerprintOf("", normalizedBody),
       normalizedBody,
       trivial: isTrivialBody(body),
     });
   }
-  return { functions, diagnostics };
+  return { functions, skipped, diagnostics: [] };
 }

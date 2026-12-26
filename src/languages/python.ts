@@ -1,42 +1,38 @@
-import type { Diagnostic, FunctionCandidate } from "../types";
-import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, splitParameters, tokensWithin, type Token } from "./lexer";
+import type { Diagnostic, FunctionCandidate, Signature, SkippedFunction } from "../types";
+import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, signatureText, splitParameters, tokensWithin, type Token } from "./lexer";
 
-/** Marks literal starts for indentation, without exposing their contents to structural parsing. */
-function bodyLayout(masked: string, tokens: Token[]): { text: string; literalContinuations: Set<number> } {
-  const characters = masked.split("");
-  const literalContinuations = new Set<number>();
-  for (const token of tokens) {
-    if (token.kind !== "string") continue;
-    characters[token.start] = "x";
-    for (let offset = token.text.indexOf("\n"); offset !== -1; offset = token.text.indexOf("\n", offset + 1)) {
-      if (token.start + offset + 1 < token.end) literalContinuations.add(token.start + offset + 1);
+const KEYWORDS = new Set(("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal "
+  + "not or pass raise return try while with yield").split(" "));
+// Nested scopes, or code that looks names up as text, make renaming unsafe.
+const RENAMING_HAZARDS = new Set(["def", "class", "lambda", "locals", "vars", "eval", "exec", "dir"]);
+
+interface Line { start: number; indent: number; }
+
+/** Lists the lines that start a statement. Continuations inside brackets or after a backslash are left out. */
+function statementLines(text: string, tokens: Token[], pairs: Map<number, number>): Line[] {
+  const lines: Line[] = [];
+  let coveredTo = -1;
+  tokens.forEach((token, index) => {
+    const previous = tokens[index - 1];
+    if (!previous || text.slice(previous.end, token.start).includes("\n")) {
+      const lineStart = token.start === 0 ? 0 : text.lastIndexOf("\n", token.start - 1) + 1;
+      if (coveredTo < token.start && previous?.text !== "\\") lines.push({ start: lineStart, indent: token.start - lineStart });
     }
-  }
-  return { text: characters.join(""), literalContinuations };
+    if (token.kind === "operator") coveredTo = Math.max(coveredTo, pairs.get(token.start) ?? -1);
+  });
+  return lines;
 }
 
-/** Finds a suite's exclusive boundary, not the last non-blank character of the masked text. */
-function bodyEnd(layout: ReturnType<typeof bodyLayout>, bodyStart: number, inline: boolean): number {
-  const { text, literalContinuations } = layout;
-  let cursor = bodyStart;
-  let depth = 0;
-  let continued = false;
-  while (cursor < text.length) {
-    const lineEnd = text.indexOf("\n", cursor);
-    const end = lineEnd === -1 ? text.length : lineEnd;
-    const line = text.slice(cursor, end);
-    if (line.trim()) {
-      if (!(inline && cursor === bodyStart) && depth === 0 && !continued && !literalContinuations.has(cursor) && !/^[ \t]/.test(line)) return cursor;
-      for (const character of line) {
-        if ("([{".includes(character)) depth += 1;
-        if (")]}".includes(character)) depth = Math.max(0, depth - 1);
-      }
-      continued = line.trimEnd().endsWith("\\");
-    }
-    if (inline && depth === 0 && !continued && !literalContinuations.has(end + 1)) return end;
-    cursor = end + 1;
+/** Maps the start of each statement line to the end of the block it opens. */
+function blockEnds(lines: Line[], length: number): Map<number, number> {
+  const ends = new Map<number, number>();
+  const following: Line[] = [];
+  for (const line of [...lines].reverse()) {
+    while (following.length > 0 && following[following.length - 1].indent > line.indent) following.pop();
+    ends.set(line.start, following[following.length - 1]?.start ?? length);
+    following.push(line);
   }
-  return text.length;
+  return ends;
 }
 
 /** Adds tokens for line breaks and block depth, because both carry meaning in Python. */
@@ -68,59 +64,174 @@ function withoutDocstring(tokens: Token[]): Token[] {
   return documented ? tokens.slice(2) : tokens;
 }
 
-function decoratorsBefore(text: string, start: number): string {
-  const decorators: string[] = [];
-  let lineStart = start;
-  while (lineStart > 0) {
-    const previous = text.lastIndexOf("\n", lineStart - 2) + 1;
-    if (text[previous] !== "@") break;
-    decorators.unshift(text.slice(previous, lineStart).trim());
-    lineStart = previous;
-  }
-  return decorators.join(" ");
+/** Returns the names in an assignment target such as `a, (b, *c)`, or nothing when it is anything else. */
+function targetNames(tokens: Token[]): string[] {
+  const simple = tokens.every((token) => token.kind === "identifier" ? !KEYWORDS.has(token.text) : [",", "*", "(", ")", "[", "]"].includes(token.text));
+  // `a[b] = 1` changes an item and binds no name.
+  const subscript = tokens.some((token, index) => ["(", "["].includes(token.text) && tokens[index - 1]?.kind === "identifier");
+  return simple && !subscript ? tokens.filter((token) => token.kind === "identifier").map((token) => token.text) : [];
 }
 
-export function extractPythonFunctions(path: string, text: string): { functions: FunctionCandidate[]; diagnostics: Diagnostic[] } {
+function statementsOf(tokens: Token[]): Token[][] {
+  const statements: Token[][] = [[]];
+  let depth = 0;
+  for (const token of tokens) {
+    if (["(", "[", "{"].includes(token.text)) depth += 1;
+    if ([")", "]", "}"].includes(token.text)) depth -= 1;
+    if (token.kind === "layout" || (token.text === ";" && depth === 0)) statements.push([]);
+    else statements[statements.length - 1].push(token);
+  }
+  return statements;
+}
+
+/** Collects names bound by statements in the function. Python makes every one of them local to the whole function. */
+function statementLocals(tokens: Token[]): { bound: Set<string>; blocked: Set<string> } {
+  const bound = new Set<string>();
+  const blocked = new Set<string>();
+  const add = (names: string[]): void => { for (const name of names) bound.add(name); };
+  for (const statement of statementsOf(tokens)) {
+    const parts = statement[0]?.text === "async" ? statement.slice(1) : statement;
+    const head = parts[0]?.text;
+    if (["import", "from", "global", "nonlocal"].includes(head)) {
+      for (const token of parts) if (token.kind === "identifier") blocked.add(token.text);
+      continue;
+    }
+    parts.forEach((token, index) => { if (token.kind === "identifier" && parts[index + 1]?.text === ":=") bound.add(token.text); });
+    if (head === "for") { add(targetNames(parts.slice(1, parts.findIndex((token) => token.text === "in")))); continue; }
+    if (head === "with" || head === "except") {
+      parts.forEach((token, index) => { if (token.text === "as" && parts[index + 1]?.kind === "identifier") bound.add(parts[index + 1].text); });
+      continue;
+    }
+    let depth = 0;
+    let from = 0;
+    parts.forEach((token, index) => {
+      if (["(", "[", "{"].includes(token.text)) depth += 1;
+      if ([")", "]", "}"].includes(token.text)) depth -= 1;
+      if (depth !== 0 || token.text !== "=") return;
+      const target = parts.slice(from, index);
+      add(targetNames(target[1]?.text === ":" ? target.slice(0, 1) : target));
+      from = index + 1;
+    });
+  }
+  return { bound, blocked };
+}
+
+/** Collects comprehension variables that are used nowhere outside the comprehension that binds them. */
+function comprehensionLocals(tokens: Token[]): string[] {
+  const spans = new Map<string, Array<[number, number]>>();
+  const rejected = new Set<string>();
+  const opens: number[] = [];
+  const closes = new Map<number, number>();
+  tokens.forEach((token, index) => {
+    if (["(", "[", "{"].includes(token.text)) opens.push(index);
+    if ([")", "]", "}"].includes(token.text)) closes.set(opens.pop() ?? -1, index);
+  });
+  const enclosing: number[] = [];
+  tokens.forEach((token, index) => {
+    if (["(", "[", "{"].includes(token.text)) enclosing.push(index);
+    if ([")", "]", "}"].includes(token.text)) enclosing.pop();
+    const open = enclosing[enclosing.length - 1];
+    if (token.text !== "for" || open === undefined) return;
+    const close = closes.get(open) ?? tokens.length;
+    let inside = index;
+    while (inside < close && tokens[inside].text !== "in") inside += 1;
+    // The iterable is read before the variable exists, so the same name there means something else.
+    let end = inside + 1;
+    for (let depth = 0; end < close; end += 1) {
+      if (["(", "[", "{"].includes(tokens[end].text)) depth += 1;
+      if ([")", "]", "}"].includes(tokens[end].text)) depth -= 1;
+      if (depth === 0 && ["for", "if", "async"].includes(tokens[end].text)) break;
+    }
+    for (const name of targetNames(tokens.slice(index + 1, inside))) {
+      spans.set(name, [...(spans.get(name) ?? []), [open, close]]);
+      if (tokens.slice(inside + 1, end).some((item) => mentions(item, name))) rejected.add(name);
+    }
+  });
+  return [...spans].filter(([name, ranges]) => !rejected.has(name)
+    && tokens.every((token, index) => !mentions(token, name) || ranges.some(([from, to]) => from < index && index < to))).map(([name]) => name);
+}
+
+function mentions(token: Token, name: string): boolean {
+  return token.kind === "string" ? /^[rRbB]?[fF]/.test(token.text) && token.text.includes(name) : token.text === name;
+}
+
+function localNames(tokens: Token[], parameters: string[]): string[] {
+  if (tokens.some((token) => token.kind === "identifier" && RENAMING_HAZARDS.has(token.text))) return [];
+  const { bound, blocked } = statementLocals(tokens);
+  for (const name of comprehensionLocals(tokens)) bound.add(name);
+  const names = new Set<string>();
+  for (const token of tokens) if (token.kind === "identifier" && bound.has(token.text) && !blocked.has(token.text) && !parameters.includes(token.text)) names.add(token.text);
+  return [...names];
+}
+
+/** Reads the decorators above a function, including ones that span several lines. */
+function decoratorsBefore(masked: string, tokens: Token[], lines: Line[], start: number): string {
+  let first = lines.findIndex((line) => line.start === start);
+  const last = first;
+  while (first > 0 && masked[lines[first - 1].start + lines[first - 1].indent] === "@") first -= 1;
+  return first === last ? "" : joinTokens(tokensWithin(tokens, lines[first].start, start));
+}
+
+/** Reads one parameter as its name, its type, and whatever a match must not ignore. */
+function readParameter(tokens: Token[]): { name?: string; type: string; fixed: string } {
+  const nameIndex = tokens[0]?.text === "*" || tokens[0]?.text === "**" ? 1 : 0;
+  if (tokens[nameIndex]?.kind !== "identifier") return { type: "", fixed: joinTokens(tokens) };
+  const rest = tokens.slice(nameIndex + 1);
+  const equals = rest.findIndex((token) => token.text === "=");
+  const annotation = equals === -1 ? rest : rest.slice(0, equals);
+  return { name: tokens[nameIndex].text, type: joinTokens(annotation.slice(1)), fixed: `${nameIndex === 1 ? tokens[0].text : ""}_${equals === -1 ? "" : ` = ${joinTokens(rest.slice(equals + 1))}`}` };
+}
+
+export function extractPythonFunctions(path: string, text: string): { functions: FunctionCandidate[]; skipped: SkippedFunction[]; diagnostics: Diagnostic[] } {
   const functions: FunctionCandidate[] = [];
-  const diagnostics: Diagnostic[] = [];
+  const skipped: SkippedFunction[] = [];
   const tokens = lex(text, "python");
   const masked = maskSource(text, tokens);
-  const layout = bodyLayout(masked, tokens);
   const lineOf = lineCounter(text);
   const pairs = bracketPairs(masked);
-  for (const match of masked.matchAll(/^(async[ \t]+)?def[ \t]+([\p{L}_][\p{L}\p{N}_]*)[ \t]*(\[[^\]]*\])?[ \t]*\(/gmu)) {
-    const name = match[2];
-    if (name.startsWith("_")) continue;
-    const start = match.index;
-    const open = start + match[0].length - 1;
-    const close = pairs.get(open);
+  const lines = statementLines(text, tokens, pairs);
+  const ends = blockEnds(lines, text.length);
+  const open: Array<{ kind: "class" | "def"; name: string; end: number }> = [];
+  for (const match of masked.matchAll(/^([ \t]*)(?:(async[ \t]+)?def[ \t]+([\p{L}_][\p{L}\p{N}_]*)[ \t]*(?:\[[^\]]*\])?[ \t]*\(|class[ \t]+([\p{L}_][\p{L}\p{N}_]*))/gmu)) {
+    const boundary = ends.get(match.index);
+    if (boundary === undefined) continue;
+    while (open.length > 0 && open[open.length - 1].end <= match.index) open.pop();
+    const start = match.index + match[1].length;
+    const insideFunction = open.some((block) => block.kind === "def");
+    const container = open.filter((block) => block.kind === "class").map((block) => block.name).join(".");
+    if (match[4]) { open.push({ kind: "class", name: match[4], end: boundary }); continue; }
+    const name = match[3];
+    open.push({ kind: "def", name, end: boundary });
+    // A function inside another function is compared as part of it.
+    if (insideFunction) continue;
+    const skip = (reason: string): void => { skipped.push({ name, startLine: lineOf(start), endLine: lineOf(Math.max(start, boundary - 1)), reason }); };
+    if (/^__.*__$/.test(name)) { skip("special method"); continue; }
+    const parenthesis = match.index + match[0].length - 1;
+    const close = pairs.get(parenthesis);
     const tail = close === undefined ? undefined : /^\s*(->[^\n]*?)?\s*:(?=[ \t]*(?:\r?\n|\S|$))/.exec(masked.slice(close + 1, close + 2000));
-    if (close === undefined || !tail) {
-      diagnostics.push({ code: "UNSUPPORTED_SIGNATURE", severity: "info", path, message: `Skipped ${name}; its signature is outside the supported Python subset.` });
-      continue;
-    }
+    if (close === undefined || !tail) { skip("unsupported signature"); continue; }
     const headerEnd = close + 1 + tail[0].length;
-    const lineEnd = masked.indexOf("\n", headerEnd);
-    const sameLine = layout.text.slice(headerEnd, lineEnd === -1 ? undefined : lineEnd);
-    const inline = Boolean(sameLine.trim());
-    const bodyStart = inline ? headerEnd : lineEnd === -1 ? masked.length : lineEnd + 1;
-    const boundary = bodyEnd(layout, bodyStart, inline);
     const body = tokensWithin(tokens, headerEnd, boundary);
     const end = body.at(-1)?.end;
-    if (end === undefined) {
-      diagnostics.push({ code: "UNBALANCED_FUNCTION", severity: "warning", path, message: `Skipped ${name}; could not find an indented function body.` });
-      continue;
-    }
-    const parameterNames: string[] = [];
-    const shapes = splitParameters(tokensWithin(tokens, open + 1, close)).map((parameter) => {
-      const nameIndex = parameter[0]?.text === "*" || parameter[0]?.text === "**" ? 1 : 0;
-      if (parameter[nameIndex]?.kind !== "identifier") return joinTokens(parameter);
-      parameterNames.push(parameter[nameIndex].text);
-      return joinTokens(parameter.map((token, index) => index === nameIndex ? { ...token, text: "_" } : token));
-    });
-    const laidOut = withoutDocstring(renameParameters(withLayout(text, body), parameterNames, "python"));
-    const returnType = joinTokens(lex(tail[1] ? text.slice(close + 1, headerEnd - 1) : "", "python"));
-    const signature = [parameterNames.length, shapes.join(","), returnType, match[1] ? "async" : "sync", decoratorsBefore(text, start), "python"].join(":");
+    if (end === undefined) { skip("no function body found"); continue; }
+    const parameters = splitParameters(tokensWithin(tokens, parenthesis + 1, close)).map(readParameter);
+    const parameterNames = parameters.flatMap((parameter) => parameter.name ?? []);
+    const source = withLayout(text, body);
+    const laidOut = withoutDocstring(renameParameters(source, parameterNames, "python", localNames(withoutDocstring(source), parameterNames)));
+    const decorators = decoratorsBefore(masked, tokens, lines, match.index);
+    const receiver = container !== "" && !decorators.includes("@ staticmethod");
+    const usesOwner = container !== "" && laidOut.some((token) => ["super", "__class__"].includes(token.text) || /^__(?!param_|local_)\w*[^_]_?$/.test(token.text) || (receiver && /\b__param_0\b/.test(token.text)));
+    const canonical = joinTokens(laidOut);
+    const shape: Signature = {
+      parameters: parameters.map((parameter) => parameter.type),
+      returns: joinTokens(lex(tail[1] ? text.slice(close + 1, headerEnd - 1) : "", "python")).replace(/^-> /, ""),
+      fixed: [parameters.map((parameter) => parameter.fixed).join(","), match[2] ? "async" : "sync", decorators].join(":"),
+      generics: "",
+      owner: usesOwner ? container : "",
+      ownerScope: usesOwner ? path : "",
+    };
+    const signature = signatureText(shape);
+    const access = name.startsWith("_") || /(?:^|\.)_/.test(container) ? "convention" : "public";
     functions.push({
       name,
       path,
@@ -128,14 +239,19 @@ export function extractPythonFunctions(path: string, text: string): { functions:
       endLine: lineOf(end - 1),
       start,
       end,
-      exported: true,
+      exported: access === "public",
+      access,
+      container,
+      nested: false,
       language: "python",
       parameterCount: parameterNames.length,
       signature,
-      fingerprint: fingerprintOf(signature, joinTokens(laidOut)),
+      shape,
+      fingerprint: fingerprintOf(signature, canonical),
+      bodyFingerprint: fingerprintOf("", canonical),
       normalizedBody: joinTokens(laidOut.filter((token) => token.kind !== "layout")),
       trivial: isTrivialBody(laidOut) || laidOut.filter((token) => token.kind !== "layout").every((token) => token.text === "pass"),
     });
   }
-  return { functions, diagnostics };
+  return { functions, skipped, diagnostics: [] };
 }

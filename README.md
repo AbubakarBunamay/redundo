@@ -13,7 +13,7 @@
 
 Redundo is a local, read-only advisory scanner. It compares Git snapshots, identifies changed helpers, and points reviewers to an existing implementation when the evidence supports reuse. It does not execute project code, call a network service, or claim behavioral equivalence. The only project setting it reads is an optional `.redundo.json`, which it parses as data.
 
-Status: `0.2.1` technical preview. Findings are advisory and require human review.
+Status: `0.3.0` technical preview. Findings are advisory and require human review.
 
 ## Example
 
@@ -21,11 +21,21 @@ A branch adds `cleanCustomerEmail`, but the project already has the same helper 
 
 ```text
 $ redundo scan --base main
-Redundo: 1 possible reuse suggestion
+Redundo: 1 possible reuse suggestion (1 changed function checked against 1 existing helper)
 
 src/checkout/customer.ts:1  cleanCustomerEmail
   Possible reuse: src/users/email.ts:1  normalizeEmail
-  Evidence: Same canonical function body after supported parameter renaming; review types, imports, side effects, and requirements before reusing.
+  Evidence: Same canonical function body after supported renaming; review types, imports, side effects, and requirements before reusing.
+```
+
+When some code could not be compared, the report says so, so an empty result is never mistaken for proof:
+
+```text
+Redundo: no duplicates found in the 1 changed function checked against 2 existing helpers, between 1a73c773187a and 2c4a29bd9332.
+
+Skipped 2 of 3 changed functions:
+  src/form.ts:2  constructor  constructor
+  src/form.ts:3  size  too small to compare
 ```
 
 ## Install
@@ -84,38 +94,51 @@ redundo find "normalize email" --ref HEAD --format json
 redundo find "parse route" --staged
 ```
 
-Opt into near-match ranking when exact matching is not enough:
+A scan reports exact matches, and likely ones that have the same body and one stated difference. Narrow or widen that:
 
 ```sh
-redundo scan --base origin/main --near
+redundo scan --base origin/main --exact   # exact matches only
+redundo scan --base origin/main --near    # also similar code, which needs more review
 ```
 
 Near matches are explicitly labeled as syntax-ranking signals, never probabilities or equivalence claims.
 
-Run `redundo --help` for every option. Text findings go to stdout. JSON output is schema version 1 and diagnostics stay on stderr. Findings and empty searches exit 0. Invalid arguments, missing revisions, missing merge bases, and unreadable snapshots exit 2.
+Run `redundo --help` for every option. Text findings go to stdout. JSON output is schema version 2 and diagnostics stay on stderr. Findings and empty searches exit 0. Invalid arguments, missing revisions, missing merge bases, and unreadable snapshots exit 2.
 
 ## Matching model
 
-The exact matcher requires the same language, parameter shape, signature information, and canonical body. Signature information covers parameter types and defaults, declared return types, `async`, generators, and decorators. The matcher removes comments and formatting and rewrites supported parameter references by position, while preserving property names, literals, operators, call targets, and control flow. It ignores empty functions, constant returns, identity functions, and direct one-call wrappers. A helper counts as existing only when the baseline already had it.
+Redundo reports three kinds of match, and always says which one it is:
 
-The near matcher uses deterministic token overlap with a conservative threshold and requires a matching signature. It reports the score only as a ranking signal. Review imports, types, side effects, error behavior, and requirements before reusing any result.
+| Kind | Shown | Meaning |
+| --- | --- | --- |
+| Exact | Always | Same language, signature, and canonical body |
+| Likely | Unless `--exact` is used | Same canonical body with one kind of difference, which is stated: types, or the class the code depends on |
+| Near | Only with `--near` | Similar tokens and the same signature |
+
+The matcher removes comments and formatting and rewrites the names of parameters. In TypeScript, JavaScript, and Python it also rewrites local variables, and in TypeScript and JavaScript the names inside callbacks. It keeps property names, literals, operators, call targets, and control flow. Default values, `async`, generators, and decorators must be equal even for a likely match.
+
+A helper counts as existing only when the baseline already had it. Copies added in the same change are reported as "both new in this change". Private helpers are included, with a note about what reuse would take.
+
+Constants, plain member reads, and functions that only pass their arguments to one other call are too small to compare. Short methods and ordinary test methods are left out of likely matches, because classes often repeat them on purpose.
+
+Review imports, types, side effects, error behavior, and requirements before reusing any result. Two files can use the same name for different things.
 
 ## Language support
 
 | Language | Files | Supported initial subset |
 | --- | --- | --- |
-| TypeScript | `.ts`, `.tsx`, `.mts`, `.cts` | Named declarations, arrow and function expressions, and public methods on exported classes; local-variable normalization |
+| TypeScript | `.ts`, `.tsx`, `.mts`, `.cts` | Named declarations, arrow and function expressions, class methods, and functions in class fields, including destructured parameters |
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Same subset through the TypeScript parser, plus CommonJS exports, without type claims |
 | Dart | `.dart` | Functions and methods with brace or `=>` bodies and simple named parameters |
-| PHP | `.php` | Named functions and non-private methods with simple parameters |
-| C | `.c`, `.h` | Brace functions; static functions are not indexed as reusable, and bodies with preprocessor directives are skipped |
-| Rust | `.rs` | Public `fn` declarations with simple typed parameters, generics, and lifetimes |
-| Go | `.go` | Exported functions and methods with simple parameters |
-| Python | `.py`, `.pyw` | Top-level `def` and `async def` functions; class methods are not indexed |
+| PHP | `.php` | Named functions and methods with simple parameters |
+| C | `.c`, `.h` | Brace functions; bodies with preprocessor directives are skipped |
+| Rust | `.rs` | `fn` declarations with simple typed parameters, generics, and lifetimes |
+| Go | `.go` | Functions and methods with simple parameters |
+| Python | `.py`, `.pyw` | `def` and `async def` functions and class methods, except special methods such as `__init__` |
 
-The adapters intentionally skip ambiguous or malformed constructs. Destructured parameters, re-export chains, macro-dependent C/Rust cases, multi-line Python decorators, generated files, and language-specific syntax outside the documented subset produce no guessed finding. Public methods on exported TypeScript/JavaScript classes are supported; framework-specific semantic behavior still requires review.
+The adapters skip ambiguous or malformed constructs instead of guessing, such as macro-dependent C and Rust, re-export chains, constructors, getters, and functions stored in objects. Skipped functions that your change touches are listed in the report when the adapter can recognize them. Functions inside other functions are compared, but never suggested for reuse.
 
-Generated and vendored paths are skipped by default: `node_modules/`, `vendor/`, `dist/`, `build/`, `coverage/`, `.git/`, and paths containing `.generated.`. A repository may replace these rules and the source-size limit in a committed `.redundo.json`:
+Files that say they are generated in their first lines are skipped. Generated and vendored paths are skipped by default: `node_modules/`, `vendor/`, `dist/`, `build/`, `coverage/`, `.git/`, and paths containing `.generated.`. A repository may replace these rules and the source-size limit in a committed `.redundo.json`:
 
 ```json
 {
@@ -126,9 +149,9 @@ Generated and vendored paths are skipped by default: `node_modules/`, `vendor/`,
 
 A pattern ending in `/` matches a directory name or path at any depth, and any other pattern matches as text. The file is parsed as data from the selected snapshot or staged index; it is never executed.
 
-## JSON v1
+## JSON v2
 
-Scan reports contain `schemaVersion`, `status`, `baseline`, `head`, `diagnostics`, and `findings`. A finding includes `ruleId`, `matchKind` (`exact` or `near`), `language`, changed and existing source references, and bounded evidence. Search reports contain `schemaVersion`, `status`, `ref`, `query`, `diagnostics`, and ranked `results`.
+Scan reports contain `schemaVersion`, `status`, `baseline`, `head`, `diagnostics`, `coverage`, and `findings`. `coverage` holds `changedFunctions`, `checkedFunctions`, `existingHelpers`, `skippedFunctions` with a reason for each, and `unreadFiles`. A finding includes `ruleId`, `matchKind` (`exact`, `likely`, or `near`), `language`, changed and existing source references, `bothNew`, an optional `note` about reuse, and bounded evidence, where `differences` explains a likely match. Search reports contain `schemaVersion`, `status`, `ref`, `query`, `diagnostics`, and ranked `results`, each with an `access` value such as `public` or `file`. Version 2 added `coverage`, `bothNew`, `note`, `access`, and likely matches.
 
 ## GitHub Actions
 
@@ -140,7 +163,7 @@ To use Redundo in another repository, check out the full history (`fetch-depth: 
 - name: Look for reusable helpers
   env:
     BASE: ${{ github.event.pull_request.base.sha }}
-  run: npx --yes redundo@0.2.1 scan --base "$BASE"
+  run: npx --yes redundo@0.3.0 scan --base "$BASE"
 ```
 
 ## Evaluation and release status
@@ -149,4 +172,4 @@ The deterministic suite uses synthetic Git histories, and `npm run pilot` runs a
 
 `npm run verify` is the local release gate for type-checking, deterministic tests, the disposable-repository pilot, and package contents. `npm run evaluate` requires an authorized labeled repository via `--repo`; without one it exits `2` with a pending status so an evidence gap cannot be mistaken for a passing evaluation.
 
-The implementation covers the local scanner, staged scans, pre-edit search, opt-in near matches, language adapters, advisory workflow, packaging, evaluation harness documentation, and release artifacts. It does not publish packages or contact external services.
+The implementation covers the local scanner, staged scans, pre-edit search, likely and opt-in near matches, language adapters, advisory workflow, packaging, evaluation harness documentation, and release artifacts. It does not publish packages or contact external services.

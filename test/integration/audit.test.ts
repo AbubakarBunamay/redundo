@@ -13,7 +13,8 @@ const COPY = "export function cleanEmail(input: string): string {\n  return inpu
 interface Report {
   status: string;
   diagnostics: Array<{ code: string; message: string }>;
-  findings: Array<{ changed: { name: string; path: string }; existing: { name: string } }>;
+  coverage: { changedFunctions: number; checkedFunctions: number; existingHelpers: number; unreadFiles: number; skippedFunctions: Array<{ name: string; reason: string }> };
+  findings: Array<{ matchKind: string; bothNew: boolean; note?: string; changed: { name: string; path: string }; existing: { name: string }; evidence: { differences: string[] } }>;
   results: Array<{ name: string; score: number }>;
 }
 
@@ -69,14 +70,16 @@ test("added text that looks like a diff header does not hide later changes", () 
   assert.equal(repo.json("scan", "--base", "HEAD~1").findings.length, 1);
 }));
 
-test("two helpers added together do not point at each other", () => withRepo((repo) => {
+test("copies added together are reported once, as new", () => withRepo((repo) => {
   repo.write("a.ts", "export const one = 1;\n");
   repo.write("b.ts", "export const two = 2;\n");
   repo.commit();
   repo.write("a.ts", HELPER);
   repo.write("b.ts", COPY);
   repo.commit();
-  assert.equal(repo.json("scan", "--base", "HEAD~1").findings.length, 0);
+  const { findings } = repo.json("scan", "--base", "HEAD~1");
+  assert.deepEqual(findings.map((finding) => [finding.changed.path, finding.existing.name, finding.bothNew]), [["b.ts", "normalizeEmail", true]]);
+  assert.match(repo.run("scan", "--base", "HEAD~1").stdout, /Same code, both new in this change: a\.ts:1/);
 }));
 
 test("submodules and symbolic links named like source files do not break a scan", () => withHelper((repo) => {
@@ -132,7 +135,7 @@ test("a staged scan before the first commit succeeds", () => withRepo((repo) => 
 test("find splits camelCase and snake_case names into words", () => withHelper((repo) => {
   repo.write("tools.py", "def parse_route_name(value):\n    return value.strip().split('/')\n");
   repo.commit();
-  assert.deepEqual(repo.json("find", "email", "normalize").results[0], { language: "typescript", path: "src/email.ts", name: "normalizeEmail", startLine: 1, endLine: 3, score: 1, reason: "name" });
+  assert.deepEqual(repo.json("find", "email", "normalize").results[0], { language: "typescript", path: "src/email.ts", name: "normalizeEmail", startLine: 1, endLine: 3, score: 1, reason: "name", access: "public" });
   assert.equal(repo.json("find", "route name").results[0].name, "parse_route_name");
   assert.equal(repo.json("find", "zzz").results.length, 0);
 }));
@@ -147,7 +150,7 @@ test("help and version succeed, and misused options fail", () => withHelper((rep
   assert.equal(repo.run("--version").stdout.trim(), version);
   assert.equal(repo.run("scan", "--base=HEAD", "--format=json").status, 0);
   assert.equal(repo.run("find", "--", "--help").status, 0);
-  for (const args of [[], ["nope"], ["scan", "--staged", "--ref", "x"], ["find", "x", "--near"], ["find", "x", "--staged", "--ref", "HEAD"], ["scan", "--staged", "--head", "HEAD"], ["scan", "--staged=1"], ["scan", "-x"]]) {
+  for (const args of [[], ["nope"], ["scan", "--staged", "--ref", "x"], ["find", "x", "--near"], ["find", "x", "--staged", "--ref", "HEAD"], ["scan", "--staged", "--head", "HEAD"], ["scan", "--staged=1"], ["scan", "--staged", "--exact", "--near"], ["find", "x", "--exact"], ["scan", "-x"]]) {
     assert.equal(repo.run(...args).status, 2, args.join(" "));
   }
 }));
@@ -190,4 +193,73 @@ test("control characters in paths are not printed", { skip: process.platform ===
   const output = repo.run("scan", "--base", "HEAD~1").stdout;
   assert.match(output, /possible reuse suggestion/);
   assert.doesNotMatch(output, /^::error::/m);
+}));
+
+test("a scan says what it checked and what it skipped", () => withHelper((repo) => {
+  repo.write("src/form.ts", "export class Form {\n  constructor() { start(); }\n  size() { return this.count; }\n  label(v: string) { return v.trim() + this.count; }\n}\n");
+  repo.write("notes.txt", "hello\n");
+  repo.commit();
+  const { coverage, findings } = repo.json("scan", "--base", "HEAD~1");
+  assert.equal(findings.length, 0);
+  assert.deepEqual(coverage, {
+    changedFunctions: 3,
+    checkedFunctions: 1,
+    existingHelpers: 1,
+    skippedFunctions: [
+      { path: "src/form.ts", name: "constructor", startLine: 2, reason: "constructor" },
+      { path: "src/form.ts", name: "size", startLine: 3, reason: "too small to compare" },
+    ],
+    unreadFiles: 1,
+  });
+  const text = repo.run("scan", "--base", "HEAD~1").stdout;
+  assert.match(text, /no duplicates found in the 1 changed function checked against 1 existing helper/);
+  assert.match(text, /Skipped 2 of 3 changed functions:/);
+  assert.match(text, /Not read: 1 changed file/);
+}));
+
+test("a change without functions is not reported as free of duplicates", () => withHelper((repo) => {
+  repo.write("notes.txt", "hello\n");
+  repo.commit();
+  const text = repo.run("scan", "--base", "HEAD~1").stdout;
+  assert.match(text, /no functions to compare/);
+  assert.doesNotMatch(text, /no duplicates found/);
+}));
+
+test("likely matches are shown by default and hidden by --exact", () => withHelper((repo) => {
+  repo.write("src/form.ts", COPY.replace("): string", "): string | null"));
+  repo.commit();
+  const [finding] = repo.json("scan", "--base", "HEAD~1").findings;
+  assert.equal(finding.matchKind, "likely");
+  assert.deepEqual(finding.evidence.differences, ["returns string | null instead of string"]);
+  assert.match(repo.run("scan", "--base", "HEAD~1").stdout, /Likely reuse: src\/email\.ts:1 {2}normalizeEmail\n {2}Difference: returns string \| null instead of string/);
+  assert.equal(repo.json("scan", "--base", "HEAD~1", "--exact").findings.length, 0);
+}));
+
+test("each pair is listed once when both functions changed", () => withRepo((repo) => {
+  repo.write("a.ts", HELPER);
+  repo.write("b.ts", COPY);
+  repo.commit();
+  repo.write("a.ts", HELPER.replace("trim()", "trimEnd()"));
+  repo.write("b.ts", COPY.replace("trim()", "trimEnd()"));
+  repo.commit();
+  assert.deepEqual(repo.json("scan", "--base", "HEAD~1").findings.map((finding) => [finding.changed.name, finding.existing.name, finding.bothNew]), [["normalizeEmail", "cleanEmail", false]]);
+}));
+
+test("private helpers are found by scan and find", () => withRepo((repo) => {
+  repo.write("src/email.ts", HELPER.replace("export ", ""));
+  repo.commit();
+  repo.write("src/form.ts", COPY);
+  repo.commit();
+  assert.match(repo.json("scan", "--base", "HEAD~1").findings[0].note ?? "", /private to its file/);
+  assert.match(repo.run("find", "normalize email").stdout, /normalizeEmail \[typescript, private\]/);
+}));
+
+test("generated files are neither checked nor suggested", () => withRepo((repo) => {
+  repo.write("src/email.ts", `// Code generated by tool. DO NOT EDIT.\n${HELPER}`);
+  repo.commit();
+  repo.write("src/form.ts", COPY);
+  repo.commit();
+  const report = repo.json("scan", "--base", "HEAD~1");
+  assert.equal(report.findings.length, 0);
+  assert.ok(report.diagnostics.some((diagnostic) => diagnostic.code === "SKIPPED_GENERATED"));
 }));
