@@ -110,7 +110,7 @@ The near matcher uses deterministic token overlap with a conservative threshold 
 | PHP | `.php` | Named functions and non-private methods with simple parameters |
 | C | `.c`, `.h` | Brace functions; static functions are not indexed as reusable, and bodies with preprocessor directives are skipped |
 | Rust | `.rs` | Public `fn` declarations with simple typed parameters, generics, and lifetimes |
-| Go | `.go` | Exported functions and methods with simple parameters |
+| Go | `.go` | Exported functions and methods with supported named, grouped, or unnamed parameter types; receiver types retained |
 | Python | `.py`, `.pyw` | Top-level `def` and `async def` functions; class methods are not indexed |
 
 The adapters intentionally skip ambiguous or malformed constructs. Destructured parameters, re-export chains, macro-dependent C/Rust cases, multi-line Python decorators, generated files, and language-specific syntax outside the documented subset produce no guessed finding. Public methods on exported TypeScript/JavaScript classes are supported; framework-specific semantic behavior still requires review.

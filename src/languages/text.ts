@@ -1,4 +1,5 @@
 import type { Diagnostic, FunctionCandidate } from "../types";
+import { normalizeGoParameters } from "./go-parameters";
 import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, splitParameters, tokensWithin, type TextLanguage, type Token } from "./lexer";
 
 type BraceLanguage = Exclude<TextLanguage, "python">;
@@ -25,8 +26,6 @@ const DART_WORDS = new Set(("return if else for in while do switch case default 
   + "finally rethrow await async yield assert int double bool num void dynamic when required").split(" "));
 
 function parameterNameIndex(tokens: Token[], language: BraceLanguage): number {
-  const identifiers = tokens.map((token, index) => ({ token, index })).filter((item) => item.token.kind === "identifier");
-  if (language === "go") return identifiers[0]?.index ?? -1;
   if (language === "rust") {
     const colon = tokens.findIndex((token) => token.text === ":");
     if (colon === -1) return tokens.findIndex((token) => token.text === "self");
@@ -109,18 +108,20 @@ export function extractTextFunctions(path: string, text: string, language: Brace
     previousEnd = end;
     const parameters = splitParameters(within(open + 1, close)).filter((parameter) => !(language === "c" && parameter.length === 1 && parameter[0].text === "void"));
     const receiver = language === "go" ? /\(([^)]*)\)/.exec(prefix)?.[1] : undefined;
-    if (receiver) parameters.unshift(lex(receiver, "go"));
-    const nameIndexes = parameters.map((parameter) => parameterNameIndex(parameter, language));
-    if (nameIndexes.includes(-1)) {
-      diagnostics.push({ code: "UNSUPPORTED_PARAMETERS", severity: "info", path, message: `Skipped ${name}; only simple named parameters are supported by the ${language} adapter.` });
+    const goParameters = language === "go" ? normalizeGoParameters(parameters) : undefined;
+    const goReceiver = receiver ? normalizeGoParameters([lex(receiver, "go")]) : [];
+    const nameIndexes = language === "go" ? [] : parameters.map((parameter) => parameterNameIndex(parameter, language));
+    if ((language === "go" && (!goParameters || !goReceiver)) || nameIndexes.includes(-1)) {
+      diagnostics.push({ code: "UNSUPPORTED_PARAMETERS", severity: "info", path, message: language === "go" ? `Skipped ${name}; the Go parameter type or name structure could not be determined.` : `Skipped ${name}; only simple named parameters are supported by the ${language} adapter.` });
       continue;
     }
     if (language === "c" && /^[ \t]*#/m.test(masked.slice(bodyStart, end))) {
       diagnostics.push({ code: "UNSUPPORTED_PREPROCESSOR", severity: "info", path, message: `Skipped ${name}; its body depends on preprocessor directives.` });
       continue;
     }
-    const parameterNames = parameters.map((parameter, index) => parameter[nameIndexes[index]].text);
-    const shapes = parameters.map((parameter, index) => joinTokens(parameter.map((token, position) => position === nameIndexes[index] ? { ...token, text: "_" } : token)));
+    const normalizedGo = goParameters ? [...(goReceiver ?? []), ...goParameters] : undefined;
+    const parameterNames = normalizedGo ? normalizedGo.map((parameter) => parameter.name) : parameters.map((parameter, index) => parameter[nameIndexes[index]].text);
+    const shapes = normalizedGo ? normalizedGo.map((parameter) => parameter.shape) : parameters.map((parameter, index) => joinTokens(parameter.map((token, position) => position === nameIndexes[index] ? { ...token, text: "_" } : token)));
     const inner = within(bodyStart, end);
     const renamed = renameParameters(inner, parameterNames, language);
     const position = { start: bodyStart, end: bodyStart };
@@ -131,8 +132,8 @@ export function extractTextFunctions(path: string, text: string, language: Brace
     const returnType = [language === "c" || language === "dart" ? prefix : "", tail[1] ?? ""].join(" ").replace(/\b(?:static|inline|extern|external)\b/g, "").replace(/\s+/g, " ").trim();
     const usesOwner = [...inner, ...lex(`${shapes.join(" ")} ${returnType}`, language)].some((token) => SELF_REFERENCES.has(token.text))
       || (language === "dart" && readsImplicitMember(inner, parameterNames));
-    const modifiers = language === "rust" ? (prefix.match(/\b(?:async|unsafe|const)\b/g) ?? []).join(" ") : "";
-    const signature = [parameters.length, shapes.join(","), returnType, generics, modifiers, usesOwner ? ownerOf(start) : "", language].join(":");
+    const modifiers = language === "rust" ? (prefix.match(/\b(?:async|unsafe|const)\b/g) ?? []).join(" ") : language === "go" && receiver ? "receiver" : "";
+    const signature = [shapes.length, shapes.join(","), returnType, generics, modifiers, usesOwner ? ownerOf(start) : "", language].join(":");
     const visible = language === "c" ? !/\bstatic\b/.test(prefix)
       : language === "go" ? /^[A-Z]/.test(name)
         : language === "rust" ? /^pub\b/.test(prefix.trim())
@@ -146,7 +147,7 @@ export function extractTextFunctions(path: string, text: string, language: Brace
       end,
       exported: visible && !name.startsWith("_"),
       language,
-      parameterCount: parameters.length,
+      parameterCount: shapes.length,
       signature,
       fingerprint: fingerprintOf(signature, normalizedBody),
       normalizedBody,
