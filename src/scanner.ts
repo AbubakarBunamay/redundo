@@ -1,6 +1,7 @@
 import { CONFIG_PATH, DEFAULT_CONFIG, parseConfig, selectPaths } from "./config";
 import { assertGitRepository, changedFiles, commitSnapshot, GitError, hasCommits, indexSnapshot, mergeBase, readBlobs, resolveCommit, stagedFiles, type Snapshot } from "./git";
 import { findMatches } from "./matcher";
+import { canReusePrivateGoHelper, isPrivateGoHelper } from "./languages/go";
 import { sortFindings } from "./report";
 import { extractSnapshot } from "./source";
 import type { ChangedFile, Diagnostic, FunctionCandidate, ScanConfig, ScanReport } from "./types";
@@ -38,12 +39,12 @@ function compareSnapshots(cwd: string, report: ScanReport, base: Snapshot, head:
   for (const [path, found] of functions) {
     if (!base.has(basePathOf(path))) continue;
     const baseNames = changedByPath.has(path) ? new Set(baseFunctions.get(basePathOf(path))?.map((fn) => fn.name)) : undefined;
-    existing.push(...found.filter((fn) => fn.exported && (!baseNames || baseNames.has(fn.name))));
+    existing.push(...found.filter((fn) => (fn.exported || (config.includePrivateGoHelpers && isPrivateGoHelper(fn))) && (!baseNames || baseNames.has(fn.name))));
   }
 
   for (const [path, file] of changedByPath) {
     for (const target of functions.get(path)?.filter((fn) => intersects(fn, file)) ?? []) {
-      const finding = findMatches(target, existing.filter((candidate) => candidate.path !== target.path || candidate.name !== target.name), near);
+      const finding = findMatches(target, existing.filter((candidate) => (candidate.path !== target.path || candidate.name !== target.name) && (candidate.exported || canReusePrivateGoHelper(target, candidate))), near);
       if (finding) report.findings.push(finding);
     }
   }

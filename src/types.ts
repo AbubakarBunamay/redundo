@@ -38,6 +38,8 @@ export interface FunctionCandidate {
   start: number;
   end: number;
   exported: boolean;
+  /** Declared package for Go candidates; absent when it cannot be identified. */
+  goPackage?: string;
   language: Language;
   parameterCount: number;
   signature: string;
@@ -76,6 +78,7 @@ export interface ChangedFile {
 export interface ScanConfig {
   excludedPaths: string[];
   maxFileBytes: number;
+  includePrivateGoHelpers: boolean;
 }
 
 export interface SearchResult {

@@ -1,4 +1,5 @@
 import { selectPaths } from "./config";
+import { isPrivateGoHelper } from "./languages/go";
 import { assertGitRepository, commitSnapshot, indexSnapshot, resolveCommit } from "./git";
 import { compareText } from "./order";
 import { errorDiagnostic, loadConfig } from "./scanner";
@@ -51,9 +52,10 @@ export function findHelpers(cwd: string, query: string, requestedRef = "HEAD", s
     if (report.diagnostics.some((diagnostic) => diagnostic.code === "SNAPSHOT_READ_ERROR")) report.status = "incomplete";
     const results: SearchResult[] = [];
     for (const candidate of [...functions.values()].flat()) {
-      if (!candidate.exported || queryWords.length === 0) continue;
+      const privateGo = config.includePrivateGoHelpers && isPrivateGoHelper(candidate);
+      if ((!candidate.exported && !privateGo) || queryWords.length === 0) continue;
       const { score, reason } = rank(candidate, queryWords);
-      if (score > 0) results.push({ language: candidate.language, path: candidate.path, name: candidate.name, startLine: candidate.startLine, endLine: candidate.endLine, score, reason });
+      if (score > 0) results.push({ language: candidate.language, path: candidate.path, name: candidate.name, startLine: candidate.startLine, endLine: candidate.endLine, score, reason: privateGo ? reason + (candidate.path.endsWith("_test.go") ? "; package-local, test-only" : "; package-local") : reason });
     }
     report.results = results
       .sort((left, right) => right.score - left.score || compareText(left.path, right.path) || left.startLine - right.startLine || compareText(left.name, right.name))

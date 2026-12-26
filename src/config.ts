@@ -7,6 +7,7 @@ const MAX_CONFIGURABLE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_CONFIG: ScanConfig = {
   excludedPaths: ["node_modules/", "vendor/", "dist/", "build/", "coverage/", ".git/", ".generated."],
   maxFileBytes: 512 * 1024,
+  includePrivateGoHelpers: false,
 };
 
 /** Reads configuration as data. Anything invalid falls back to a default and is reported. */
@@ -20,12 +21,14 @@ export function parseConfig(text: string | undefined, diagnostics: Diagnostic[])
     warn(`Could not read ${CONFIG_PATH} as a JSON object; using defaults.`);
     return DEFAULT_CONFIG;
   }
-  const { excludedPaths, maxFileBytes } = parsed as { excludedPaths?: unknown; maxFileBytes?: unknown };
+  const { excludedPaths, maxFileBytes, includePrivateGoHelpers } = parsed as { excludedPaths?: unknown; maxFileBytes?: unknown; includePrivateGoHelpers?: unknown };
   const config = { ...DEFAULT_CONFIG };
   if (Array.isArray(excludedPaths) && excludedPaths.every((value) => typeof value === "string" && value.length > 0)) config.excludedPaths = excludedPaths as string[];
   else if (excludedPaths !== undefined) warn("excludedPaths must be a list of non-empty strings; using the default list.");
   if (typeof maxFileBytes === "number" && maxFileBytes > 0 && maxFileBytes <= MAX_CONFIGURABLE_BYTES) config.maxFileBytes = maxFileBytes;
   else if (maxFileBytes !== undefined) warn(`maxFileBytes must be between 1 and ${MAX_CONFIGURABLE_BYTES}; using the default limit.`);
+  if (typeof includePrivateGoHelpers === "boolean") config.includePrivateGoHelpers = includePrivateGoHelpers;
+  else if (includePrivateGoHelpers !== undefined) warn("includePrivateGoHelpers must be a boolean; using the default (false).");
   return config;
 }
 
