@@ -11,9 +11,9 @@
   A read-only Git-aware advisory scanner for spotting reusable helpers before you write them again.
 </p>
 
-Redundo is a local, read-only advisory scanner. It compares Git snapshots, identifies changed helpers, and points reviewers to an existing implementation when the evidence supports reuse. It does not execute project code, load project configuration, call a network service, or claim behavioral equivalence.
+Redundo is a local, read-only advisory scanner. It compares Git snapshots, identifies changed helpers, and points reviewers to an existing implementation when the evidence supports reuse. It does not execute project code, call a network service, or claim behavioral equivalence. The only project setting it reads is an optional `.redundo.json`, which it parses as data.
 
-Status: `0.2.0` technical preview. Findings are advisory and require human review.
+Status: `0.2.1` technical preview. Findings are advisory and require human review.
 
 ## Example
 
@@ -140,7 +140,7 @@ To use Redundo in another repository, check out the full history (`fetch-depth: 
 - name: Look for reusable helpers
   env:
     BASE: ${{ github.event.pull_request.base.sha }}
-  run: npx --yes redundo@0.2.0 scan --base "$BASE"
+  run: npx --yes redundo@0.2.1 scan --base "$BASE"
 ```
 
 ## Evaluation and release status

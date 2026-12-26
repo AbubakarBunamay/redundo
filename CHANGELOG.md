@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+### Fixed
+
+- Python functions that differ only in a string at the very end, such as `+ "!"` and `+ "?"`, are no longer reported as exact matches. Thanks to @mcpdev80 for the report and the fix.
+- The README now says that Redundo reads an optional `.redundo.json`.
+
 ## 0.2.0
 
 First version prepared for npm.

@@ -1,6 +1,6 @@
 {
   "name": "redundo",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Find the code you already wrote. A read-only, Git-aware CLI that spots duplicate helper functions before you merge them.",
   "author": "Abubakar Bunamay",
   "license": "MIT",
