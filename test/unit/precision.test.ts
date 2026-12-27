@@ -178,3 +178,44 @@ test("reads repetitive or deeply nested source quickly and without throwing", ()
   }
   assert.equal(extractSource("a.ts", repeat("(")).diagnostics[0].code, "PARSE_FAILED");
 });
+
+test("Go grouped names and explicitly repeated parameter types have the same signature", () => {
+  assert.equal(matchKind("go", "func A(a, b int) int { return (a+b)*2 }", "func B(x int, y int) int { return (x+y)*2 }"), "exact");
+  assert.equal(matchKind("go", "func A(a, b string) string { return a+b+\"!\" }", "func B(x string, y string) string { return x+y+\"!\" }"), "exact");
+  assert.equal(matchKind("go", "func A(a, b int) int { return (a+int(b))*2 }", "func B(x int, y int64) int { return (x+int(y))*2 }"), undefined);
+});
+
+test("Go unnamed parameters keep the actual type, not a fictional parameter name", () => {
+  const body = " { a := 7; return a*2 }";
+  assert.equal(matchKind("go", "func A(int) int"+body, "func B(string) int"+body), undefined);
+  assert.equal(matchKind("go", "func A(pkg.First) int"+body, "func B(pkg.Second) int"+body), undefined);
+  assert.equal(matchKind("go", "func A([]int) int"+body, "func B([]string) int"+body), undefined);
+  assert.equal(matchKind("go", "func A(int, string) int"+body, "func B(x int, y string) int"+body), "exact");
+  // An unnamed parameter type must not be rewritten in the body as a value reference.
+  assert.equal(matchKind("go", "func A(int) int { return int(1.0)*2 }", "func B(string) int { return int(1.0)*2 }"), undefined);
+});
+
+test("Go receivers retain unnamed receiver type and grouped named method parameters", () => {
+  assert.equal(matchKind("go", "func (*Service) A(v int) int { return v*2+1 }", "func (*Other) B(v int) int { return v*2+1 }"), undefined);
+  assert.equal(matchKind("go", "func (s *Service) A(a, b int) int { return s.n+a+b }", "func (x *Service) B(y int, z int) int { return x.n+y+z }"), "exact");
+});
+
+test("Go parameter types retain compound and generic type shapes and separate methods from functions", () => {
+  const body = " { x := 7; return x*2 }";
+  for (const [left, right] of [
+    ["[]int", "[]string"], ["map[string]int", "map[string]string"],
+    ["chan<- int", "<-chan int"], ["Box[int]", "Box[string]"],
+    ["func(int) string", "func(string) string"], ["...int", "...string"],
+  ]) {
+    assert.equal(matchKind("go", `func A(${left}) int${body}`, `func B(${right}) int${body}`), undefined, left);
+    assert.equal(matchKind("go", `func A(v ${left}) int${body}`, `func B(${left}) int${body}`), "exact", left);
+  }
+  assert.equal(matchKind("go", "func (s *Service) A(v int) int { return s.n+v*2 }", "func B(s *Service, v int) int { return s.n+v*2 }"), undefined);
+});
+
+test("Go blank parameter identifiers are not rewritten in the body", () => {
+  const left = extractSource("a.go", "func A(_ int, n int) int { _ = n; return n*2 }").functions[0];
+  assert.ok(left);
+  assert.match(left.normalizedBody, /^_ = __param_1/);
+  assert.doesNotMatch(left.normalizedBody, /__param_0/);
+});

@@ -1,4 +1,5 @@
 import type { Access, Diagnostic, FunctionCandidate, Signature, SkippedFunction } from "../types";
+import { normalizeGoParameters } from "./go-parameters";
 import { bracketPairs, fingerprintOf, isTrivialBody, joinTokens, lex, lineCounter, maskSource, renameParameters, signatureText, splitParameters, tokensWithin, type TextLanguage, type Token } from "./lexer";
 
 type BraceLanguage = Exclude<TextLanguage, "python">;
@@ -25,8 +26,6 @@ const DART_WORDS = new Set(("return if else for in while do switch case default 
   + "finally rethrow await async yield assert int double bool num void dynamic when required").split(" "));
 
 function parameterNameIndex(tokens: Token[], language: BraceLanguage): number {
-  const identifiers = tokens.map((token, index) => ({ token, index })).filter((item) => item.token.kind === "identifier");
-  if (language === "go") return identifiers[0]?.index ?? -1;
   if (language === "rust") {
     const colon = tokens.findIndex((token) => token.text === ":");
     if (colon === -1) return tokens.findIndex((token) => token.text === "self");
@@ -127,9 +126,10 @@ export function extractTextFunctions(path: string, text: string, language: Brace
     }
     const parameters = splitParameters(within(open + 1, close)).filter((parameter) => !(language === "c" && parameter.length === 1 && parameter[0].text === "void"));
     const receiver = language === "go" ? /\(([^)]*)\)/.exec(prefix)?.[1] : undefined;
-    if (receiver) parameters.unshift(lex(receiver, "go"));
-    const nameIndexes = parameters.map((parameter) => parameterNameIndex(parameter, language));
-    if (nameIndexes.includes(-1)) {
+    const goParameters = language === "go" ? normalizeGoParameters(parameters) : undefined;
+    const goReceiver = receiver ? normalizeGoParameters([lex(receiver, "go")]) : [];
+    const nameIndexes = language === "go" ? [] : parameters.map((parameter) => parameterNameIndex(parameter, language));
+    if ((language === "go" && (!goParameters || !goReceiver)) || nameIndexes.includes(-1)) {
       skipped.push({ name, startLine: lineOf(start), endLine: lineOf(end), reason: "unsupported parameters" });
       continue;
     }
@@ -137,8 +137,9 @@ export function extractTextFunctions(path: string, text: string, language: Brace
       skipped.push({ name, startLine: lineOf(start), endLine: lineOf(end), reason: "uses preprocessor directives" });
       continue;
     }
-    const parameterNames = parameters.map((parameter, index) => parameter[nameIndexes[index]].text);
-    const shapes = parameters.map((parameter, index) => joinTokens(parameter.map((token, position) => position === nameIndexes[index] ? { ...token, text: "_" } : token)));
+    const normalizedGo = goParameters && [...(goReceiver ?? []), ...goParameters];
+    const parameterNames = normalizedGo ? normalizedGo.map((parameter) => parameter.name) : parameters.map((parameter, index) => parameter[nameIndexes[index]].text);
+    const shapes = normalizedGo ? normalizedGo.map((parameter) => parameter.shape) : parameters.map((parameter, index) => joinTokens(parameter.map((token, position) => position === nameIndexes[index] ? { ...token, text: "_" } : token)));
     const inner = within(bodyStart, end);
     const renamed = renameParameters(inner, parameterNames, language);
     const position = { start: bodyStart, end: bodyStart };
@@ -176,7 +177,7 @@ export function extractTextFunctions(path: string, text: string, language: Brace
       container,
       nested: false,
       language,
-      parameterCount: parameters.length,
+      parameterCount: shapes.length,
       signature,
       shape,
       fingerprint: fingerprintOf(signature, normalizedBody),
