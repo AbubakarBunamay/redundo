@@ -36,8 +36,8 @@ function similarity(a: Set<string>, b: Set<string>): number {
 }
 
 function compareCandidates(left: FunctionCandidate, right: FunctionCandidate): number {
-  // A helper that can be reused as it is comes before one that has to be exported first.
-  return Number(right.exported) - Number(left.exported) || compareText(left.path, right.path) || left.startLine - right.startLine || compareText(left.name, right.name);
+  // A helper that can be reused as it is comes before one that has to be moved or exported first.
+  return Number(TEST_PATH.test(left.path)) - Number(TEST_PATH.test(right.path)) || Number(right.exported) - Number(left.exported) || compareText(left.path, right.path) || left.startLine - right.startLine || compareText(left.name, right.name);
 }
 
 function typesOf(types: string[]): string { return `(${types.map((type) => type || "untyped").join(", ")})`; }
@@ -71,8 +71,9 @@ function isSizeable(fn: FunctionCandidate, sameOwner: boolean): boolean {
   return fn.normalizedBody.split(" ").length >= (!sameOwner && TEST_PATH.test(fn.path) ? MIN_TEST_METHOD_TOKENS : MIN_TOKENS);
 }
 
-/** Says what reuse would take when the existing helper is not public. */
+/** Says what reuse would take when the existing helper is not public or belongs to the tests. */
 export function accessNote(existing: FunctionCandidate, target?: FunctionCandidate): string | undefined {
+  if (target && TEST_PATH.test(existing.path) && !TEST_PATH.test(target.path)) return "only in test code. Move it before reusing.";
   const sameFile = target?.path === existing.path;
   const directory = (path: string): string => path.slice(0, path.lastIndexOf("/") + 1);
   switch (existing.access) {

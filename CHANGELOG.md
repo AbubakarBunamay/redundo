@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+### Added
+
+- A helper that exists only in test code is still suggested, now with a note that it has to be moved before reusing it. A match outside the tests is suggested first. Inspired by @mcpdev80's pull request (#8).
+
+### Fixed
+
+- Go functions with unnamed parameters of different types are no longer called exact matches, and `a, b int` now matches `x int, y int`. Thanks to @mcpdev80 for the report and the fix (#9).
+
 ## 0.3.0
 
 Catches more duplicates, and says what it did not check.

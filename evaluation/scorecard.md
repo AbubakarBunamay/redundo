@@ -12,7 +12,7 @@
 | Local end-to-end pilot | 7 pilot scenarios passing | `evaluation/pilot-report.md`, `npm run pilot` | Pass |
 | Production pilot precision/recall | Not measured | No production repository or labels supplied | Pending |
 | Agent discovery | Not measured across fresh sessions | No pilot task supplied | Pending |
-| Cross-platform CI | 0.2.1 passed on Linux, macOS, and Windows; 0.3.0 has only run locally on Linux | `.github/workflows/ci.yml` | Pending |
+| Cross-platform CI | 0.3.0 passed on Linux, macOS, and Windows; 0.3.1 has only run locally on Linux | `.github/workflows/ci.yml` | Pending |
 | Repository location portability | Scans from a repository subdirectory; worktree-compatible Git detection | integration suite | Pass |
 
 ## 0.3.0 on public projects

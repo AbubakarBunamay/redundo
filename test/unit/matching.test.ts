@@ -100,3 +100,10 @@ test("explains the functions it does not compare", () => {
   ]);
   assert.deepEqual(skipped("a.c", "int main(void) { return run(1) + 1; }\nint a(int v[]) { return v[0] + 1; }"), [["main", "program entry point"], ["a", "unsupported parameters"]]);
 });
+
+test("a helper that only exists in test code is still shown, with a note", () => {
+  const go = (name: string): string => `func ${name}(v int) int { return v*2 + 1 }`;
+  assert.match(findMatches(read("pkg/new.go", go("a"))[0], read("pkg/old_test.go", go("b")))?.note ?? "", /only in test code/);
+  assert.equal(findMatches(read("pkg/new_test.go", go("a"))[0], read("pkg/old_test.go", go("b")))?.note, undefined);
+  assert.equal(findMatches(read("pkg/new.go", go("a"))[0], [...read("pkg/a_test.go", go("B")), ...read("pkg/z.go", go("c"))])?.existing.name, "c");
+});

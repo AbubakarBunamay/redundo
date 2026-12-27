@@ -13,7 +13,7 @@
 
 Redundo is a local, read-only advisory scanner. It compares Git snapshots, identifies changed helpers, and points reviewers to an existing implementation when the evidence supports reuse. It does not execute project code, call a network service, or claim behavioral equivalence. The only project setting it reads is an optional `.redundo.json`, which it parses as data.
 
-Status: `0.3.0` technical preview. Findings are advisory and require human review.
+Status: `0.3.1` technical preview. Findings are advisory and require human review.
 
 ## Example
 
@@ -117,7 +117,7 @@ Redundo reports three kinds of match, and always says which one it is:
 
 The matcher removes comments and formatting and rewrites the names of parameters. In TypeScript, JavaScript, and Python it also rewrites local variables, and in TypeScript and JavaScript the names inside callbacks. It keeps property names, literals, operators, call targets, and control flow. Default values, `async`, generators, and decorators must be equal even for a likely match.
 
-A helper counts as existing only when the baseline already had it. Copies added in the same change are reported as "both new in this change". Private helpers are included, with a note about what reuse would take.
+A helper counts as existing only when the baseline already had it. Copies added in the same change are reported as "both new in this change". Private helpers, and helpers that exist only in test code, are included with a note about what reuse would take.
 
 Constants, plain member reads, and functions that only pass their arguments to one other call are too small to compare. Short methods and ordinary test methods are left out of likely matches, because classes often repeat them on purpose.
 
@@ -133,7 +133,7 @@ Review imports, types, side effects, error behavior, and requirements before reu
 | PHP | `.php` | Named functions and methods with simple parameters |
 | C | `.c`, `.h` | Brace functions; bodies with preprocessor directives are skipped |
 | Rust | `.rs` | `fn` declarations with simple typed parameters, generics, and lifetimes |
-| Go | `.go` | Functions and methods with simple parameters |
+| Go | `.go` | Functions and methods with named, grouped, or unnamed parameters |
 | Python | `.py`, `.pyw` | `def` and `async def` functions and class methods, except special methods such as `__init__` |
 
 The adapters skip ambiguous or malformed constructs instead of guessing, such as macro-dependent C and Rust, re-export chains, constructors, getters, and functions stored in objects. Skipped functions that your change touches are listed in the report when the adapter can recognize them. Functions inside other functions are compared, but never suggested for reuse.
@@ -163,7 +163,7 @@ To use Redundo in another repository, check out the full history (`fetch-depth: 
 - name: Look for reusable helpers
   env:
     BASE: ${{ github.event.pull_request.base.sha }}
-  run: npx --yes redundo@0.3.0 scan --base "$BASE"
+  run: npx --yes redundo@0.3.1 scan --base "$BASE"
 ```
 
 ## Evaluation and release status
